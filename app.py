@@ -3502,7 +3502,7 @@ def _build_drag_groups_payload(sorted_items):
 
 
 def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup, show_group_info=False):
-    """Renders Interactive Mouse Drag & Drop Color Table (default) or Static Color Table."""
+    """Renders Static Color Table (default) or Interactive Mouse Drag & Drop Color Table (for editing)."""
     if not items:
         st.info("ဒီ Category ထဲတွင် Assign ချထားသော MS မရှိသေးပါ။")
         return
@@ -3525,7 +3525,8 @@ def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup
 
     view_mode = st.radio(
         "View Mode",
-        ["🖱️ Drag & Drop Table (Mouse နဲ့ ဖိဆွဲချိန်း)", "🎨 Static Color Table (Copy Text)"],
+        ["🎨 Static Color Table (Copy Text)", "🖱️ Drag & Drop Table (Edit / ဖိဆွဲချိန်း)"],
+        index=0,
         horizontal=True,
         key=f"view_mode_{tab_key}",
         label_visibility="collapsed",
