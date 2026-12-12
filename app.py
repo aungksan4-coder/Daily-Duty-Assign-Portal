@@ -1,9 +1,13 @@
 import io
 import os
+import re
 import copy
 import json
 import hashlib
 import tempfile
+import urllib.request
+import urllib.parse
+import urllib.error
 from collections import defaultdict
 from datetime import datetime
 import pandas as pd
@@ -22,6 +26,11 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+DEFAULT_GSHEET_URL = "https://docs.google.com/spreadsheets/d/1ocoL19tx6VoKWIoxhbmxmpV5nsJcg7LL5PwxvFQm4Yw/edit?gid=1502808078#gid=1502808078"
+DEFAULT_GSHEET_ENG_TAB = "Eng Data"
+DEFAULT_GSHEET_MS_TAB = "MS Data"
+DEFAULT_GSHEET_BAD_TAB = "Bad Eng"
 
 MDY_AREAS = {"Zone-1", "Zone-2", "Zone-3", "FiberOps"}
 AREA_ORDER = {
@@ -124,6 +133,11 @@ def _persist_current_state():
         "preferred_zero_leader_widget": st.session_state.get("preferred_zero_leader_widget", "None"),
         "selected_gchat_ms_widget": st.session_state.get("selected_gchat_ms_widget", []),
         "strict_gchat_ms_widget": st.session_state.get("strict_gchat_ms_widget", True),
+        "eng_master_source_mode": st.session_state.get("eng_master_source_mode"),
+        "gsheet_url_input": st.session_state.get("gsheet_url_input", DEFAULT_GSHEET_URL),
+        "gsheet_tab_input": st.session_state.get("gsheet_tab_input", DEFAULT_GSHEET_ENG_TAB),
+        "gsheet_ms_tab_input": st.session_state.get("gsheet_ms_tab_input", DEFAULT_GSHEET_MS_TAB),
+        "gsheet_bad_tab_input": st.session_state.get("gsheet_bad_tab_input", DEFAULT_GSHEET_BAD_TAB),
         "saved_eng_upload_names": st.session_state.get("saved_eng_upload_names", []),
         "saved_ms_upload_names": st.session_state.get("saved_ms_upload_names", []),
         "saved_cs_upload_names": st.session_state.get("saved_cs_upload_names", []),
@@ -201,47 +215,406 @@ def normalize_app_label(app_name: str) -> str:
     return s
 
 
-def load_master_data(file_source):
-    eng_df = pd.read_excel(file_source, sheet_name="Eng Data")
-    ms_df = pd.read_excel(file_source, sheet_name="MS Data")
-    bad_df = pd.read_excel(file_source, sheet_name="Bad Eng")
+def _clean_eng_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Cleans Engineer master DataFrame from either Excel or Google Sheets ('Eng Data' tab).
+    Auto-detects header row & Engineer/Area/App columns even if extra columns exist.
+    """
+    if raw_df is None or raw_df.empty:
+        raise ValueError("Eng Data tab ထဲတွင် Data မရှိပါ။")
 
-    eng_df = eng_df.dropna(subset=[eng_df.columns[0]]).copy()
-    eng_df.columns = [str(c).strip() for c in eng_df.columns]
-    eng_col, area_col, app_col = eng_df.columns[0], eng_df.columns[1], eng_df.columns[2]
-    eng_df = eng_df.rename(
-        columns={eng_col: "Engineer List", area_col: "Area", app_col: "App"}
+    df = raw_df.copy()
+
+    def _find_cols(cols_list):
+        norm = [str(c).strip().lower() for c in cols_list]
+        eng_idx = None
+        area_idx = None
+        app_idx = None
+        for idx, c in enumerate(norm):
+            if eng_idx is None and (
+                "engineer" in c or c in ("eng", "eng name", "eng list", "name", "engineer name", "engineer list")
+            ):
+                eng_idx = idx
+            elif area_idx is None and ("area" in c or "zone" in c or "region" in c or "location" in c):
+                area_idx = idx
+            elif app_idx is None and ("app" in c or "chat" in c or "platform" in c):
+                app_idx = idx
+        return eng_idx, area_idx, app_idx
+
+    eng_i, area_i, app_i = _find_cols(df.columns.tolist())
+
+    if eng_i is None or area_i is None or app_i is None:
+        max_scan = min(5, len(df))
+        for r_idx in range(max_scan):
+            row_vals = [str(v).strip() if pd.notna(v) else "" for v in df.iloc[r_idx].tolist()]
+            c_e, c_a, c_p = _find_cols(row_vals)
+            if c_e is not None and (c_a is not None or c_p is not None):
+                df = df.iloc[r_idx + 1 :].copy()
+                df.columns = row_vals
+                eng_i, area_i, app_i = c_e, c_a, c_p
+                break
+
+    if eng_i is None or area_i is None or app_i is None:
+        if df.shape[1] < 3:
+            raise ValueError("Eng Data တွင် အနည်းဆုံး Column 3 ခု (Engineer List, Area, App) ပါရန် လိုအပ်ပါသည်။")
+        eng_i, area_i, app_i = 0, 1, 2
+
+    out = pd.DataFrame(
+        {
+            "Engineer List": df.iloc[:, eng_i],
+            "Area": df.iloc[:, area_i],
+            "App": df.iloc[:, app_i],
+        }
     )
-    eng_df["Engineer List"] = eng_df["Engineer List"].astype(str).str.strip()
-    eng_df["Area"] = eng_df["Area"].astype(str).str.strip()
-    eng_df["App"] = eng_df["App"].astype(str).apply(normalize_app_label)
-    eng_df = eng_df.drop_duplicates(subset=["Engineer List"], keep="first").reset_index(
-        drop=True
+    out = out.dropna(subset=["Engineer List"]).copy()
+    out["Engineer List"] = out["Engineer List"].astype(str).str.strip()
+    out["Area"] = out["Area"].fillna("").astype(str).str.strip()
+    out["App"] = out["App"].fillna("").astype(str).apply(normalize_app_label)
+    out = out[out["Engineer List"] != ""]
+    out = out[~out["Engineer List"].str.lower().isin({"nan", "engineer list", "engineer name", "eng name"})]
+    out = out.drop_duplicates(subset=["Engineer List"], keep="first").reset_index(drop=True)
+    if out.empty:
+        raise ValueError("Eng Data tab ထဲတွင် Engineer စာရင်း မတွေ့ပါ။")
+    return out
+
+
+def _clean_ms_dataframe(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Cleans MS Support master DataFrame from either Excel or Google Sheets ('MS Data' tab).
+    Auto-detects MS Name, Region, Role columns.
+    """
+    if raw_df is None or raw_df.empty:
+        raise ValueError("MS Data tab ထဲတွင် Data မရှိပါ။")
+
+    df = raw_df.copy()
+
+    def _find_ms_cols(cols_list):
+        norm = [str(c).strip().lower() for c in cols_list]
+        ms_i = reg_i = role_i = None
+        for idx, c in enumerate(norm):
+            if ms_i is None and ("ms" in c or c in ("name", "support", "ms list", "ms name")):
+                ms_i = idx
+            elif reg_i is None and ("region" in c or "city" in c or "branch" in c or "loc" in c):
+                reg_i = idx
+            elif role_i is None and ("role" in c or "level" in c or "rank" in c or "position" in c):
+                role_i = idx
+        return ms_i, reg_i, role_i
+
+    ms_i, reg_i, role_i = _find_ms_cols(df.columns.tolist())
+
+    if ms_i is None or reg_i is None or role_i is None:
+        max_scan = min(5, len(df))
+        for r_idx in range(max_scan):
+            row_vals = [str(v).strip() if pd.notna(v) else "" for v in df.iloc[r_idx].tolist()]
+            c_m, c_rg, c_rl = _find_ms_cols(row_vals)
+            if c_m is not None and (c_rg is not None or c_rl is not None):
+                df = df.iloc[r_idx + 1 :].copy()
+                df.columns = row_vals
+                ms_i, reg_i, role_i = c_m, c_rg, c_rl
+                break
+
+    if ms_i is None or reg_i is None or role_i is None:
+        if df.shape[1] < 3:
+            raise ValueError("MS Data တွင် အနည်းဆုံး Column 3 ခု (MS Name, Region, Role) ပါရန် လိုအပ်ပါသည်။")
+        ms_i, reg_i, role_i = 0, 1, 2
+
+    out = pd.DataFrame(
+        {
+            "MS Name": df.iloc[:, ms_i],
+            "Region": df.iloc[:, reg_i],
+            "Role": df.iloc[:, role_i],
+        }
     )
+    out = out.dropna(subset=["MS Name"]).copy()
+    out["MS Name"] = out["MS Name"].astype(str).str.strip()
+    out["Region"] = out["Region"].fillna("").astype(str).str.strip().str.upper()
+    out["Role"] = out["Role"].fillna("").astype(str).str.strip().str.title()
+    out = out[out["MS Name"] != ""]
+    out = out[~out["MS Name"].str.lower().isin({"nan", "ms name", "ms list"})]
+    out = out.drop_duplicates(subset=["MS Name"], keep="first").reset_index(drop=True)
+    if out.empty:
+        raise ValueError("MS Data tab ထဲတွင် MS စာရင်း မတွေ့ပါ။")
+    return out
 
-    ms_df = ms_df.dropna(subset=[ms_df.columns[0]]).copy()
-    ms_df.columns = [str(c).strip() for c in ms_df.columns]
-    ms_col, reg_col, role_col = ms_df.columns[0], ms_df.columns[1], ms_df.columns[2]
-    ms_df = ms_df.rename(columns={ms_col: "MS Name", reg_col: "Region", role_col: "Role"})
-    ms_df["MS Name"] = ms_df["MS Name"].astype(str).str.strip()
-    ms_df["Region"] = ms_df["Region"].astype(str).str.strip().str.upper()
-    ms_df["Role"] = ms_df["Role"].astype(str).str.strip().str.title()
-    ms_df = ms_df.drop_duplicates(subset=["MS Name"], keep="first").reset_index(drop=True)
 
-    # Parse Bad Eng tab: Col B (idx 1) = Eng Name, Col C..F (idx 2..5) = Priority MS
+def _parse_bad_eng_dataframe(raw_df: pd.DataFrame) -> dict:
+    """
+    Parses Bad Eng priority rules from either Excel or Google Sheets ('Bad Eng' tab).
+    Supports any number of priority MS columns (Col C, D, E, F, G, ...).
+    """
+    if raw_df is None or raw_df.empty:
+        return {}
+
+    df = raw_df.copy()
+    norm_cols = [str(c).strip().lower() for c in df.columns.tolist()]
+
+    # Find Eng Name column (default index 1 = Column B: Zone | Eng Name | MS Name...)
+    eng_col_idx = None
+    for idx, c in enumerate(norm_cols):
+        if "eng" in c or c in ("engineer", "engineer name", "engineer list", "eng name"):
+            eng_col_idx = idx
+            break
+    if eng_col_idx is None:
+        eng_col_idx = 1 if df.shape[1] >= 3 else 0
+
+    prio_start_idx = eng_col_idx + 1
     bad_map = {}
-    for _, row in bad_df.iterrows():
-        if len(row) < 3 or pd.isna(row.iloc[1]):
+
+    for _, row in df.iterrows():
+        if len(row) <= prio_start_idx or pd.isna(row.iloc[eng_col_idx]):
             continue
-        ename = str(row.iloc[1]).strip()
-        priorities = [
-            str(v).strip()
-            for v in row.iloc[2:]
-            if pd.notna(v) and str(v).strip() != ""
-        ]
-        if ename and priorities:
+        ename = str(row.iloc[eng_col_idx]).strip()
+        if not ename or ename.lower() in {"nan", "eng name", "engineer name", "engineer list"}:
+            continue
+        priorities = []
+        seen_p = set()
+        for v in row.iloc[prio_start_idx:]:
+            if pd.isna(v):
+                continue
+            p_str = str(v).strip()
+            if p_str and p_str.lower() not in {"nan", "ms name"} and p_str not in seen_p:
+                priorities.append(p_str)
+                seen_p.add(p_str)
+        if priorities:
             bad_map[ename] = priorities
 
+    return bad_map
+
+
+def parse_gsheet_url(url_or_id: str):
+    """Extracts (spreadsheet_id, gid_or_None) from a Google Sheets URL or raw ID."""
+    s = str(url_or_id or "").strip()
+    if not s:
+        return None, None
+    m_id = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", s)
+    sheet_id = m_id.group(1) if m_id else (s if re.fullmatch(r"[a-zA-Z0-9-_]{20,}", s) else None)
+    m_gid = re.search(r"[#&?]gid=(\d+)", s)
+    gid = m_gid.group(1) if m_gid else None
+    return sheet_id, gid
+
+
+def _get_service_account_info():
+    """Checks Streamlit secrets or local JSON file for Google Service Account credentials."""
+    try:
+        for secret_key in ("gcp_service_account", "google_service_account", "google_credentials", "gspread"):
+            if secret_key in st.secrets:
+                val = st.secrets[secret_key]
+                if isinstance(val, str):
+                    return json.loads(val)
+                return dict(val)
+    except Exception:
+        pass
+
+    for local_fname in ("service_account.json", "credentials.json"):
+        local_path = os.path.join(os.getcwd(), local_fname)
+        if os.path.exists(local_path):
+            try:
+                with open(local_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+    return None
+
+
+def _read_gspread_tab_df(sh, tab_name: str, allow_empty: bool = False) -> pd.DataFrame:
+    ws = None
+    try:
+        ws = sh.worksheet(tab_name)
+    except Exception:
+        target_low = tab_name.strip().lower()
+        for candidate in sh.worksheets():
+            if candidate.title.strip().lower() == target_low:
+                ws = candidate
+                break
+    if ws is None:
+        if allow_empty:
+            return pd.DataFrame()
+        raise ValueError(f"Google Sheet ထဲတွင် '{tab_name}' Tab မတွေ့ပါ။")
+
+    rows = ws.get_all_values()
+    if not rows or len(rows) < 2:
+        if allow_empty:
+            return pd.DataFrame()
+        raise ValueError(f"'{tab_name}' Tab ထဲတွင် Data မရှိပါ။")
+    # Pad rows to uniform width
+    max_len = max(len(r) for r in rows)
+    header = [str(c) for c in rows[0]] + [f"Unnamed_{i}" for i in range(len(rows[0]), max_len)]
+    body = [r + [""] * (max_len - len(r)) for r in rows[1:]]
+    return pd.DataFrame(body, columns=header)
+
+
+def _fetch_gsheet_public_csv_df(sheet_id: str, tab_name: str, gid=None) -> pd.DataFrame:
+    """Fetches a single tab from Google Sheets via public CSV export (using headers=1 to prevent row merging)."""
+    encoded_tab = urllib.parse.quote(tab_name.strip())
+    urls_to_try = [
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={encoded_tab}&headers=1"
+    ]
+    if gid:
+        urls_to_try.append(
+            f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+        )
+
+    last_err = None
+    for url in urls_to_try:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; DailyDutyPortal/1.0)"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_bytes = resp.read()
+                content_type = str(resp.headers.get("Content-Type", "")).lower()
+            head_txt = raw_bytes[:500].decode("utf-8", errors="ignore").lower()
+            if (
+                "text/html" in content_type
+                or "<!doctype html" in head_txt
+                or "<html" in head_txt
+                or "accounts.google.com" in head_txt
+            ):
+                raise PermissionError(
+                    "Google Sheet သည် Private ဖြစ်နေပါသည်။ Share → 'Anyone with the link (Viewer)' ဖွင့်ပေးပါ (သို့မဟုတ် Streamlit Secrets ထဲတွင် Service Account ထည့်ပေးပါ)။"
+                )
+            return pd.read_csv(io.BytesIO(raw_bytes))
+        except PermissionError:
+            raise
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Google Sheet မှ '{tab_name}' ဖတ်မရပါ: {last_err}")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_all_master_from_gsheet(
+    gsheet_url: str,
+    eng_tab: str = DEFAULT_GSHEET_ENG_TAB,
+    ms_tab: str = DEFAULT_GSHEET_MS_TAB,
+    bad_tab: str = DEFAULT_GSHEET_BAD_TAB,
+):
+    """
+    Loads ALL 3 Master Data tabs ('Eng Data', 'MS Data', 'Bad Eng') directly from Google Sheets!
+    Auto-refreshes every 60 seconds (or immediately when Sync Now is clicked).
+    Returns (eng_df, ms_df, bad_map, auth_mode, synced_at).
+    """
+    sheet_id, gid = parse_gsheet_url(gsheet_url)
+    if not sheet_id:
+        raise ValueError("Google Sheet URL မမှန်ကန်ပါ။")
+
+    sa_info = _get_service_account_info()
+    if sa_info:
+        try:
+            import gspread
+            from google.oauth2.service_account import Credentials
+
+            scopes = [
+                "https://www.googleapis.com/auth/spreadsheets.readonly",
+                "https://www.googleapis.com/auth/drive.readonly",
+            ]
+            creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
+            gc = gspread.authorize(creds)
+            sh = gc.open_by_key(sheet_id)
+
+            eng_raw = _read_gspread_tab_df(sh, eng_tab, allow_empty=False)
+            ms_raw = _read_gspread_tab_df(sh, ms_tab, allow_empty=False)
+            bad_raw = _read_gspread_tab_df(sh, bad_tab, allow_empty=True)
+
+            eng_df = _clean_eng_dataframe(eng_raw)
+            ms_df = _clean_ms_dataframe(ms_raw)
+            bad_map = _parse_bad_eng_dataframe(bad_raw)
+            return eng_df, ms_df, bad_map, "Service Account (Private)", datetime.now().strftime("%H:%M:%S")
+        except ImportError:
+            pass
+
+    # Public / Anyone-with-link CSV mode
+    eng_raw = _fetch_gsheet_public_csv_df(
+        sheet_id,
+        eng_tab,
+        gid=gid if eng_tab.strip().lower() == DEFAULT_GSHEET_ENG_TAB.lower() else None,
+    )
+    ms_raw = _fetch_gsheet_public_csv_df(sheet_id, ms_tab, gid=None)
+    try:
+        bad_raw = _fetch_gsheet_public_csv_df(sheet_id, bad_tab, gid=None)
+    except Exception:
+        bad_raw = pd.DataFrame()
+
+    eng_df = _clean_eng_dataframe(eng_raw)
+    ms_df = _clean_ms_dataframe(ms_raw)
+    bad_map = _parse_bad_eng_dataframe(bad_raw)
+    return eng_df, ms_df, bad_map, "Google Sheet Link", datetime.now().strftime("%H:%M:%S")
+
+
+def sync_live_assignments_with_master(assignments, unassigned, eng_df, bad_map, ms_df):
+    """
+    Syncs Area, City Group, App, Bad Eng rules, and MS Role/Region/Hard Cap on existing live assignments
+    whenever Master Data is updated from Google Sheets.
+    Returns (updated_count, change_notes_list).
+    """
+    if assignments is None:
+        return 0, []
+    eng_lookup = eng_df.set_index("Engineer List").to_dict("index")
+    ms_lookup = ms_df.set_index("MS Name").to_dict("index")
+    updated_count = 0
+    notes = []
+
+    for ms_name, rec in assignments.items():
+        if ms_name in ms_lookup:
+            m_info = ms_lookup[ms_name]
+            new_reg = m_info["Region"]
+            new_role = m_info["Role"]
+            new_cap = get_hard_cap(new_role)
+            if rec["ms"].get("Region") != new_reg or rec["ms"].get("Role") != new_role:
+                rec["ms"]["Region"] = new_reg
+                rec["ms"]["Role"] = new_role
+                rec["ms"]["Hard Cap"] = new_cap
+                notes.append(f"MS {ms_name}: {new_reg}/{new_role}")
+                updated_count += 1
+
+        for e in rec["engineers"]:
+            ename = e["Engineer List"]
+            if ename in eng_lookup:
+                info = eng_lookup[ename]
+                new_area = info["Area"]
+                new_city = get_city_group(new_area)
+                new_app = info["App"]
+                if e["Area"] != new_area or e["App"] != new_app:
+                    notes.append(f"{ename}: {e['Area']}/{e['App']} → {new_area}/{new_app}")
+                    e["Area"] = new_area
+                    e["City Group"] = new_city
+                    e["App"] = new_app
+                    updated_count += 1
+            new_is_bad = ename in bad_map
+            new_prios = order_bad_priorities_leader_last(bad_map.get(ename, []), ms_lookup)
+            if e.get("Is Bad") != new_is_bad or e.get("Bad Priorities") != new_prios:
+                e["Is Bad"] = new_is_bad
+                e["Bad Priorities"] = new_prios
+                updated_count += 1
+        _refresh_ms_flags(rec)
+
+    for e in unassigned or []:
+        ename = e["Engineer List"]
+        if ename in eng_lookup:
+            info = eng_lookup[ename]
+            new_area = info["Area"]
+            new_city = get_city_group(new_area)
+            new_app = info["App"]
+            if e["Area"] != new_area or e["App"] != new_app:
+                notes.append(f"{ename}: {e['Area']}/{e['App']} → {new_area}/{new_app}")
+                e["Area"] = new_area
+                e["City Group"] = new_city
+                e["App"] = new_app
+                updated_count += 1
+        e["Is Bad"] = ename in bad_map
+        e["Bad Priorities"] = order_bad_priorities_leader_last(bad_map.get(ename, []), ms_lookup)
+
+    return updated_count, notes
+
+
+def load_master_data(file_source):
+    eng_df_raw = pd.read_excel(file_source, sheet_name="Eng Data")
+    ms_df_raw = pd.read_excel(file_source, sheet_name="MS Data")
+    bad_df_raw = pd.read_excel(file_source, sheet_name="Bad Eng")
+
+    eng_df = _clean_eng_dataframe(eng_df_raw)
+    ms_df = _clean_ms_dataframe(ms_df_raw)
+    bad_map = _parse_bad_eng_dataframe(bad_df_raw)
     return eng_df, ms_df, bad_map
 
 
@@ -3641,6 +4014,11 @@ def main():
                 "preferred_zero_leader_widget",
                 "selected_gchat_ms_widget",
                 "strict_gchat_ms_widget",
+                "eng_master_source_mode",
+                "gsheet_url_input",
+                "gsheet_tab_input",
+                "gsheet_ms_tab_input",
+                "gsheet_bad_tab_input",
             ]:
                 if w_key in saved and saved[w_key] is not None:
                     st.session_state[w_key] = saved[w_key]
@@ -3651,37 +4029,152 @@ def main():
     # ------------------------------------------
     with st.sidebar:
         st.header("⚙️ Master Data")
-        uploaded_master = st.file_uploader(
-            "Master Excel File တင်ရန် (Eng Data / MS Data / Bad Eng)",
-            type=["xlsx"],
-            help="Default အနေဖြင့် folder ထဲရှိ 'Data For Daily Duty Assign Portal.xlsx' ကို အလိုအလျောက် ဖတ်ပေးပါမည်။",
+
+        eng_master_source_mode = st.radio(
+            "Master Data ယူမည့်နေရာ",
+            ["🌐 Google Sheet (Live Sync)", "📄 Excel File Only"],
+            index=0,
+            key="eng_master_source_mode",
+            help="Google Sheet ကို ရွေးထားပါက Eng Data, MS Data နှင့် Bad Eng ၃ ခုလုံးကို Sheet ထဲမှ တိုက်ရိုက် Live ဆွဲဖတ်ပေးပါမည်။ Excel ဖိုင် မလိုအပ်ပါ။",
         )
 
-        master_source = None
-        if uploaded_master is not None:
-            master_source = uploaded_master
+        gsheet_url = st.session_state.get("gsheet_url_input", DEFAULT_GSHEET_URL)
+        gsheet_eng_tab = st.session_state.get("gsheet_tab_input", DEFAULT_GSHEET_ENG_TAB)
+        gsheet_ms_tab = st.session_state.get("gsheet_ms_tab_input", DEFAULT_GSHEET_MS_TAB)
+        gsheet_bad_tab = st.session_state.get("gsheet_bad_tab_input", DEFAULT_GSHEET_BAD_TAB)
+        manual_sync_clicked = False
+
+        eng_df = None
+        ms_df = None
+        bad_map = {}
+        gsheet_synced_at = None
+        gs_auth_mode = None
+
+        if eng_master_source_mode.startswith("🌐"):
+            if st.button(
+                "🔄 Sync Google Sheet Now (Data အသစ်ဆွဲမည်)",
+                type="primary",
+                use_container_width=True,
+                key="btn_sync_gsheet_now",
+            ):
+                load_all_master_from_gsheet.clear()
+                manual_sync_clicked = True
+
+            with st.expander("🔧 Google Sheet Link / Tabs ချိန်ညှိရန်"):
+                gsheet_url = st.text_input(
+                    "Google Sheet URL",
+                    value=gsheet_url,
+                    key="gsheet_url_input",
+                )
+                gsheet_eng_tab = st.text_input(
+                    "Eng Data Tab Name",
+                    value=gsheet_eng_tab,
+                    key="gsheet_tab_input",
+                )
+                gsheet_ms_tab = st.text_input(
+                    "MS Data Tab Name",
+                    value=gsheet_ms_tab,
+                    key="gsheet_ms_tab_input",
+                )
+                gsheet_bad_tab = st.text_input(
+                    "Bad Eng Tab Name",
+                    value=gsheet_bad_tab,
+                    key="gsheet_bad_tab_input",
+                )
+                st.caption(
+                    "Auto-Sync: 60 စက္ကန့်တစ်ခါ အလိုအလျောက် စစ်ပေးပြီး ချက်ချင်းဆွဲချင်ပါက **Sync Google Sheet Now** ကို နှိပ်နိုင်ပါသည်။"
+                )
+
+            try:
+                eng_df, ms_df, bad_map, gs_auth_mode, gsheet_synced_at = load_all_master_from_gsheet(
+                    gsheet_url,
+                    eng_tab=gsheet_eng_tab,
+                    ms_tab=gsheet_ms_tab,
+                    bad_tab=gsheet_bad_tab,
+                )
+
+                # Sync live assignments if Eng Data / MS Data / Bad Eng changed in Google Sheet
+                if st.session_state.assignments is not None:
+                    upd_cnt, upd_notes = sync_live_assignments_with_master(
+                        st.session_state.assignments,
+                        st.session_state.unassigned,
+                        eng_df,
+                        bad_map,
+                        ms_df,
+                    )
+                    if upd_cnt > 0:
+                        _persist_current_state()
+                        st.info(
+                            f"🔄 Google Sheet အသစ်အတိုင်း လက်ရှိ Assign များ ({upd_cnt} ချက်) ကို Update လုပ်ပြီးပါပြီ။"
+                        )
+                    elif manual_sync_clicked:
+                        st.toast(
+                            f"✅ Sync ပြီးပါပြီ! ({len(eng_df)} Eng | {len(ms_df)} MS | {len(bad_map)} Bad Eng)",
+                            icon="🔄",
+                        )
+                elif manual_sync_clicked:
+                    st.toast(
+                        f"✅ Sync ပြီးပါပြီ! ({len(eng_df)} Eng | {len(ms_df)} MS | {len(bad_map)} Bad Eng)",
+                        icon="🔄",
+                    )
+
+                st.success(
+                    f"✅ Google Sheet Live Synced!\n\n"
+                    f"• Source: 🌐 **{gs_auth_mode}**\n"
+                    f"• Engineers (`{gsheet_eng_tab}`): **{len(eng_df)}**\n"
+                    f"• MS Support (`{gsheet_ms_tab}`): **{len(ms_df)}**\n"
+                    f"• Bad Eng Rules (`{gsheet_bad_tab}`): **{len(bad_map)}**\n"
+                    f"• Last Sync: **{gsheet_synced_at}** (Auto 60s)"
+                )
+            except Exception as gs_exc:
+                st.error(f"⚠️ Google Sheet ချိတ်မရသေးပါ:\n\n{gs_exc}")
+                # Graceful fallback to local/uploaded Excel only if Google Sheet fails
+                default_path = "Data For Daily Duty Assign Portal.xlsx"
+                fallback_excel = st.file_uploader(
+                    "ယာယီ Master Excel File တင်သုံးရန် (Fallback)",
+                    type=["xlsx"],
+                    key="fallback_excel_uploader",
+                )
+                fallback_src = fallback_excel if fallback_excel is not None else (
+                    default_path if os.path.exists(default_path) else None
+                )
+                if fallback_src is not None:
+                    try:
+                        eng_df, ms_df, bad_map = load_master_data(fallback_src)
+                        st.info(
+                            f"📄 Excel Fallback ဖြင့် ယာယီဖွင့်ထားပါသည် "
+                            f"({len(eng_df)} Eng | {len(ms_df)} MS | {len(bad_map)} Bad Eng)"
+                        )
+                    except Exception as xl_exc:
+                        st.error(f"Fallback Excel ဖတ်ရာတွင် Error: {xl_exc}")
+                        st.stop()
+                else:
+                    st.stop()
         else:
+            uploaded_master = st.file_uploader(
+                "Master Excel File တင်ရန် (Eng Data / MS Data / Bad Eng)",
+                type=["xlsx"],
+                help="Excel ဖိုင်တင်သုံးလိုပါက ဤနေရာတွင် Upload တင်ပါ။",
+                key="excel_only_master_uploader",
+            )
             default_path = "Data For Daily Duty Assign Portal.xlsx"
-            if os.path.exists(default_path):
-                master_source = default_path
-
-        if master_source is None:
-            st.error(
-                "Master Excel file မတွေ့ပါ။ ဘေးဘက်တွင် 'Data For Daily Duty Assign Portal.xlsx' ကို Upload တင်ပေးပါ။"
+            master_source = uploaded_master if uploaded_master is not None else (
+                default_path if os.path.exists(default_path) else None
             )
-            st.stop()
-
-        try:
-            eng_df, ms_df, bad_map = load_master_data(master_source)
-            st.success(
-                f"✅ Master Data Loaded!\n\n"
-                f"• Engineers: **{len(eng_df)}**\n"
-                f"• MS Support: **{len(ms_df)}**\n"
-                f"• Bad Eng Rules: **{len(bad_map)}**"
-            )
-        except Exception as exc:
-            st.error(f"Master Excel ဖတ်ရာတွင် Error ဖြစ်နေပါသည်: {exc}")
-            st.stop()
+            if master_source is None:
+                st.error("Master Excel file မတွေ့ပါ။ Excel ဖိုင် Upload တင်ပေးပါ (သို့မဟုတ် Google Sheet Mode ပြန်ရွေးပါ)။")
+                st.stop()
+            try:
+                eng_df, ms_df, bad_map = load_master_data(master_source)
+                st.success(
+                    f"✅ Master Excel Loaded!\n\n"
+                    f"• Engineers: **{len(eng_df)}**\n"
+                    f"• MS Support: **{len(ms_df)}**\n"
+                    f"• Bad Eng Rules: **{len(bad_map)}**"
+                )
+            except Exception as exc:
+                st.error(f"Master Excel ဖတ်ရာတွင် Error ဖြစ်နေပါသည်: {exc}")
+                st.stop()
 
         st.divider()
         st.subheader("👑 Leader 0-Assign Setting")
@@ -3716,6 +4209,22 @@ def main():
             st.rerun()
 
         with st.expander("📖 Master Data ကြည့်ရန်"):
+            st.write(f"**Eng Data ({len(eng_df)} ယောက်)**")
+            eng_search_q = st.text_input(
+                "Engineer ရှာကြည့်ရန်",
+                placeholder="နာမည် သို့မဟုတ် Area ရိုက်ရှာပါ...",
+                key="sidebar_eng_search",
+            )
+            if eng_search_q.strip():
+                q_low = eng_search_q.strip().lower()
+                filtered_eng_view = eng_df[
+                    eng_df["Engineer List"].str.lower().str.contains(q_low, na=False)
+                    | eng_df["Area"].str.lower().str.contains(q_low, na=False)
+                    | eng_df["App"].str.lower().str.contains(q_low, na=False)
+                ]
+            else:
+                filtered_eng_view = eng_df
+            st.dataframe(filtered_eng_view, use_container_width=True, hide_index=True, height=220)
             st.write("**MS Data**")
             st.dataframe(ms_df, use_container_width=True, hide_index=True)
             st.write("**Bad Eng Priority**")
