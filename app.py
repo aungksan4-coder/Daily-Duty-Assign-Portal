@@ -32,6 +32,8 @@ DEFAULT_GSHEET_ENG_TAB = "Eng Data"
 DEFAULT_GSHEET_MS_TAB = "MS Data"
 DEFAULT_GSHEET_BAD_TAB = "Bad Eng"
 
+MAX_UNDO_STEPS = 25
+
 MDY_AREAS = {"Zone-1", "Zone-2", "Zone-3", "FiberOps"}
 AREA_ORDER = {
     "Zone-1": 1,
@@ -160,6 +162,7 @@ def _persist_current_state():
         "all_changed_ms": st.session_state.get("all_changed_ms", []),
         "changed_eng_badges": st.session_state.get("changed_eng_badges", {}),
         "pending_dual_origin_ms": st.session_state.get("pending_dual_origin_ms", []),
+        "undo_stack": st.session_state.get("undo_stack", [])[-15:],
     }
     sig = hashlib.md5(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -1704,6 +1707,8 @@ def _record_changes_to_session(changes, new_asgn, merge_with_pending_dual=False)
                 merged.append(m)
         touched_ms = merged
         st.session_state.pending_dual_origin_ms = []
+        st.session_state.undo_stack = []
+        st.session_state.undo_notice = None
 
     if touched_ms:
         st.session_state.latest_changed_ms = touched_ms
@@ -1717,6 +1722,103 @@ def _record_changes_to_session(changes, new_asgn, merge_with_pending_dual=False)
         cur_badges = dict(st.session_state.get("changed_eng_badges", {}))
         cur_badges.update(new_badges)
         st.session_state.changed_eng_badges = cur_badges
+
+
+def _push_undo_snapshot(action_label: str):
+    """Saves a deep snapshot of current assignments, change_history, and changed-table state before any edit."""
+    if st.session_state.get("assignments") is None:
+        return
+    snap = {
+        "label": str(action_label or "Edit"),
+        "assignments": copy.deepcopy(st.session_state.assignments),
+        "unassigned": copy.deepcopy(st.session_state.get("unassigned", [])),
+        "change_history": copy.deepcopy(st.session_state.get("change_history", [])),
+        "car_share_list": sorted(list(st.session_state.get("car_share_set", set()))),
+        "last_applied_car_share": (
+            list(st.session_state.last_applied_car_share)
+            if st.session_state.get("last_applied_car_share") is not None
+            else None
+        ),
+        "cs_swap_notice": st.session_state.get("cs_swap_notice"),
+        "latest_changed_ms": copy.deepcopy(st.session_state.get("latest_changed_ms", [])),
+        "all_changed_ms": copy.deepcopy(st.session_state.get("all_changed_ms", [])),
+        "changed_eng_badges": copy.deepcopy(st.session_state.get("changed_eng_badges", {})),
+        "pending_dual_origin_ms": copy.deepcopy(st.session_state.get("pending_dual_origin_ms", [])),
+    }
+    stack = list(st.session_state.get("undo_stack", []))
+    stack.append(snap)
+    if len(stack) > MAX_UNDO_STEPS:
+        stack = stack[-MAX_UNDO_STEPS:]
+    st.session_state.undo_stack = stack
+
+
+def _perform_undo() -> bool:
+    """Pops the latest snapshot from undo_stack and restores assignments & Change Log completely."""
+    stack = list(st.session_state.get("undo_stack", []))
+    if not stack:
+        return False
+    snap = stack.pop()
+    st.session_state.undo_stack = stack
+    st.session_state.assignments = snap.get("assignments")
+    st.session_state.unassigned = snap.get("unassigned", [])
+    st.session_state.change_history = snap.get("change_history", [])
+    st.session_state.car_share_set = set(snap.get("car_share_list", []))
+    lac = snap.get("last_applied_car_share")
+    st.session_state.last_applied_car_share = tuple(lac) if isinstance(lac, list) else None
+    st.session_state.cs_swap_notice = snap.get("cs_swap_notice")
+    st.session_state.latest_changed_ms = snap.get("latest_changed_ms", [])
+    st.session_state.all_changed_ms = snap.get("all_changed_ms", [])
+    st.session_state.changed_eng_badges = snap.get("changed_eng_badges", {})
+    st.session_state.pending_dual_origin_ms = snap.get("pending_dual_origin_ms", [])
+    st.session_state.undo_notice = (
+        f"↩️ Undo လုပ်ပြီးပါပြီ ({snap.get('label', 'Last Edit')}) — Change Log ထဲမှလည်း ဖယ်ရှားပြီးပါပြီ။"
+    )
+    st.session_state.manual_editor_ver = st.session_state.get("manual_editor_ver", 0) + 1
+    _persist_current_state()
+    return True
+
+
+def _inject_global_ctrl_z_shortcut(can_undo: bool):
+    """Attaches a safe Ctrl+Z / Cmd+Z shortcut on the main Streamlit window to trigger the Undo button."""
+    can_undo_js = "true" if can_undo else "false"
+    components.html(
+        f"""
+        <script>
+        (function() {{
+          try {{
+            const pWin = window.parent;
+            if (!pWin || !pWin.document) return;
+            pWin.__dutyCanUndo = {can_undo_js};
+            if (pWin.__dutyCtrlZListenerBound) return;
+            pWin.__dutyCtrlZListenerBound = true;
+            pWin.document.addEventListener("keydown", function(e) {{
+              if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+              if (!e.key || e.key.toLowerCase() !== "z") return;
+              const ae = pWin.document.activeElement;
+              if (ae) {{
+                const tag = (ae.tagName || "").toLowerCase();
+                if (tag === "input" || tag === "textarea" || tag === "select" || ae.isContentEditable) {{
+                  return;
+                }}
+              }}
+              if (!pWin.__dutyCanUndo) return;
+              const btns = Array.from(pWin.document.querySelectorAll("button"));
+              const undoBtn = btns.find(function(b) {{
+                return !b.disabled && b.innerText && b.innerText.indexOf("↩️ Undo") !== -1;
+              }});
+              if (undoBtn) {{
+                e.preventDefault();
+                e.stopPropagation();
+                undoBtn.click();
+              }}
+            }}, true);
+          }} catch (err) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
 
 
 def _refresh_dual_flag(rec):
@@ -2853,6 +2955,32 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     color: #222;
     border-color: #bbb;
   }
+  .undo-inline-btn {
+    background: #334155;
+    color: #f8fafc;
+    border: 1px solid #64748b;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.12s ease;
+  }
+  .undo-inline-btn:hover:not(:disabled) {
+    background: #f59e0b;
+    color: #111827;
+    border-color: #d97706;
+  }
+  .undo-inline-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  .hint-bar.light-theme .undo-inline-btn {
+    background: #e2e8f0;
+    color: #1e293b;
+    border-color: #94a3b8;
+  }
   .pick-banner {
     display: none;
     justify-content: space-between;
@@ -3358,6 +3486,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   <div class="hint-bar" id="hintBar">
     <span>🖱️ <b>Drag &amp; Drop / Click ရွှေ့</b> | <b>🔄</b> Same-App Replace | <b>❌</b> Leave Remove</span>
     <div class="hint-right">
+      <button type="button" id="undoInlineBtn" class="undo-inline-btn" disabled title="Ctrl+Z">↩️ Undo (0)</button>
       <label style="font-size:11px;">Height:
         <select id="heightSelect" class="height-select">
           <option value="500" selected>Compact (500px)</option>
@@ -3428,6 +3557,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   let currentBoardKey = "default";
   let groupsByMs = {};
   let unassignedMaster = [];
+  let undoCountAvailable = 0;
   let parentListenersAttached = false;
   let usedPointerCapture = false;
   let modalOpen = false;
@@ -3438,6 +3568,18 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   const indTop = document.getElementById("scrollIndTop");
   const indBottom = document.getElementById("scrollIndBottom");
   const heightSelect = document.getElementById("heightSelect");
+  const undoInlineBtn = document.getElementById("undoInlineBtn");
+
+  function triggerBoardUndo() {
+    if (undoCountAvailable <= 0) return;
+    statusEl.textContent = "Undoing...";
+    emitComponentAction({ action: "undo_last" });
+  }
+
+  undoInlineBtn.addEventListener("click", function(e) {
+    e.stopPropagation();
+    triggerBoardUndo();
+  });
   const pickBanner = document.getElementById("pickBanner");
   const pickBannerText = document.getElementById("pickBannerText");
   const pickCancelBtn = document.getElementById("pickCancelBtn");
@@ -4125,6 +4267,16 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }, { capture: true });
 
   window.addEventListener("keydown", function(e) {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key && e.key.toLowerCase() === "z") {
+      const ae = document.activeElement;
+      const tag = ae ? (ae.tagName || "").toLowerCase() : "";
+      if (tag !== "input" && tag !== "textarea" && tag !== "select" && !modalOpen && undoCountAvailable > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerBoardUndo();
+        return;
+      }
+    }
     if (e.key === "Escape") {
       if (modalOpen) { closeActionModal(); return; }
       if (activeDrag) finishDrag(false);
@@ -4151,6 +4303,13 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     const bannerLabel = args.banner_label || "MS Name";
     const showGroupInfo = !!args.show_group_info;
     unassignedMaster = args.unassigned_master || [];
+    undoCountAvailable = Number(args.undo_count || 0);
+    const lastUndoLabel = args.last_undo_label || "";
+    undoInlineBtn.disabled = undoCountAvailable <= 0;
+    undoInlineBtn.textContent = "↩️ Undo (" + undoCountAvailable + ")";
+    undoInlineBtn.title = undoCountAvailable > 0
+      ? ("Undo: " + lastUndoLabel + " (Ctrl+Z)")
+      : "Undo လုပ်စရာ မရှိသေးပါ (Ctrl+Z)";
     currentBoardKey = args.board_key || bannerLabel;
 
     isLightTheme = !!(theme && theme.base === "light");
@@ -4473,11 +4632,14 @@ def render_tab_with_drag_and_table(
 
     drag_board = _get_drag_board_component(DRAG_BOARD_HASH)
     groups_payload = _build_drag_groups_payload(sorted_items)
+    cur_undo_stack = st.session_state.get("undo_stack", [])
     drag_event = drag_board(
         groups=groups_payload,
         banner_label=banner_label,
         show_group_info=show_group_info,
         unassigned_master=unassigned_master_payload,
+        undo_count=len(cur_undo_stack),
+        last_undo_label=(cur_undo_stack[-1]["label"] if cur_undo_stack else ""),
         board_key=tab_key,
         key=f"native_dnd_{tab_key}",
         default=None,
@@ -4491,7 +4653,11 @@ def render_tab_with_drag_and_table(
         st.session_state.last_drag_event_id = drag_event["event_id"]
         act = drag_event.get("action")
 
-        if act == "move_eng":
+        if act == "undo_last":
+            if _perform_undo():
+                st.rerun()
+
+        elif act == "move_eng":
             eng_name = drag_event.get("engineer")
             to_ms = drag_event.get("to_ms")
             if eng_name and to_ms:
@@ -4499,9 +4665,11 @@ def render_tab_with_drag_and_table(
                     asgn, eng_name, to_ms, ms_lookup
                 )
                 if changes:
+                    _push_undo_snapshot(f"Drag & Drop: {eng_name} → {to_ms}")
                     for ch in changes:
                         ch["Type"] = "🖱️ Drag & Drop"
                     st.session_state.assignments = new_asgn
+                    st.session_state.undo_notice = None
                     _record_changes_to_session(changes, new_asgn)
                     st.session_state.manual_editor_ver += 1
                     _persist_current_state()
@@ -4515,7 +4683,9 @@ def render_tab_with_drag_and_table(
                     asgn, eng_name, auto_rebalance=auto_reb
                 )
                 if changes:
+                    _push_undo_snapshot(f"Leave Remove: {eng_name}")
                     st.session_state.assignments = new_asgn
+                    st.session_state.undo_notice = None
                     _record_changes_to_session(changes, new_asgn)
                     st.session_state.manual_editor_ver += 1
                     _persist_current_state()
@@ -4545,7 +4715,9 @@ def render_tab_with_drag_and_table(
                         asgn, leave_eng, rep_dict
                     )
                     if changes:
+                        _push_undo_snapshot(f"Same-App Replace: {leave_eng} → {replace_eng}")
                         st.session_state.assignments = new_asgn
+                        st.session_state.undo_notice = None
                         _record_changes_to_session(changes, new_asgn)
                         st.session_state.manual_editor_ver += 1
                         _persist_current_state()
@@ -4578,6 +4750,8 @@ def main():
         ("all_changed_ms", []),
         ("changed_eng_badges", {}),
         ("pending_dual_origin_ms", []),
+        ("undo_stack", []),
+        ("undo_notice", None),
         ("_hydrated_from_disk", False),
         ("_last_saved_sig", ""),
         ("_last_saved_time", None),
@@ -4608,6 +4782,7 @@ def main():
             st.session_state.all_changed_ms = saved.get("all_changed_ms", [])
             st.session_state.changed_eng_badges = saved.get("changed_eng_badges", {})
             st.session_state.pending_dual_origin_ms = saved.get("pending_dual_origin_ms", [])
+            st.session_state.undo_stack = saved.get("undo_stack", [])
             st.session_state._last_saved_time = saved.get("saved_at")
 
             st.session_state.saved_eng_upload_names = saved.get("saved_eng_upload_names", [])
@@ -5118,7 +5293,9 @@ def main():
                 new_asgn, cs_changes, cs_info = apply_car_share_swap_to_existing(
                     st.session_state.assignments, live_active_car_share
                 )
+                _push_undo_snapshot("Car Share Swap")
                 st.session_state.assignments = new_asgn
+                st.session_state.undo_notice = None
                 st.session_state.car_share_set = set(live_active_car_share)
                 st.session_state.last_applied_car_share = cur_cs_sig
                 ts = datetime.now().strftime("%H:%M:%S")
@@ -5271,6 +5448,9 @@ def main():
         k4.metric("Pending Dual Alert", len(unassigned))
         k5.metric("Dual-App MS", dual_ms_cnt)
 
+        if st.session_state.undo_notice:
+            st.info(st.session_state.undo_notice)
+
         if st.session_state.cs_swap_notice:
             st.success(st.session_state.cs_swap_notice)
 
@@ -5292,7 +5472,9 @@ def main():
                 new_asgn, cs_changes, cs_info = apply_car_share_swap_to_existing(
                     asgn, live_active_car_share
                 )
+                _push_undo_snapshot("Car Share Swap")
                 st.session_state.assignments = new_asgn
+                st.session_state.undo_notice = None
                 st.session_state.car_share_set = set(live_active_car_share)
                 st.session_state.last_applied_car_share = tuple(sorted(live_active_car_share))
                 ts = datetime.now().strftime("%H:%M:%S")
@@ -5440,7 +5622,9 @@ def main():
                     new_asgn, new_unassigned, dual_changes = assign_dual_engineers_with_relief(
                         asgn, unassigned, selections, auto_reduce_load=auto_reduce_dual_load
                     )
+                    _push_undo_snapshot("Dual Assignment")
                     st.session_state.assignments = new_asgn
+                    st.session_state.undo_notice = None
                     st.session_state.unassigned = new_unassigned
                     _record_changes_to_session(dual_changes, new_asgn, merge_with_pending_dual=True)
                     st.session_state.manual_editor_ver += 1
@@ -5459,7 +5643,19 @@ def main():
         excel_bytes = build_excel_export(asgn, unassigned)
         today_str = datetime.now().strftime("%Y-%m-%d")
 
-        dl_col1, dl_col2 = st.columns([2, 2])
+        undo_stack_now = st.session_state.get("undo_stack", [])
+        can_undo_now = len(undo_stack_now) > 0
+        last_undo_hint = (
+            f"နောက်ဆုံးလုပ်ဆောင်မှု: {undo_stack_now[-1]['label']} (Ctrl+Z ဖြင့်လည်း Undo လုပ်နိုင်သည်)"
+            if can_undo_now
+            else "Undo လုပ်စရာ ပြောင်းလဲမှု မရှိသေးပါ (Ctrl+Z)"
+        )
+
+        if overloaded_dual_ms:
+            dl_col1, dl_col_undo, dl_col2 = st.columns([2, 1.3, 1.7])
+        else:
+            dl_col1, dl_col_undo, dl_col2 = st.columns([2.2, 1.3, 1.5])
+
         with dl_col1:
             st.download_button(
                 label="📥 Color-Coded Excel ဖိုင် Download ဆွဲရန် (.xlsx)",
@@ -5469,6 +5665,19 @@ def main():
                 type="primary",
                 use_container_width=True,
             )
+        with dl_col_undo:
+            if st.button(
+                f"↩️ Undo ({len(undo_stack_now)}) [Ctrl+Z]",
+                use_container_width=True,
+                disabled=not can_undo_now,
+                help=last_undo_hint,
+                key="btn_global_undo_main",
+            ):
+                if _perform_undo():
+                    st.rerun()
+
+        _inject_global_ctrl_z_shortcut(can_undo_now)
+
         with dl_col2:
             if overloaded_dual_ms:
                 if st.button(
@@ -5482,7 +5691,9 @@ def main():
                         cur_a, r_ch = rebalance_dual_ms_load(cur_a, d_ms)
                         all_relief.extend(r_ch)
                     if all_relief:
+                        _push_undo_snapshot("Dual Load Relief")
                         st.session_state.assignments = cur_a
+                        st.session_state.undo_notice = None
                         _record_changes_to_session(all_relief, cur_a)
                         st.session_state.manual_editor_ver += 1
                         _persist_current_state()
@@ -5637,7 +5848,9 @@ def main():
                 new_asgn, changes = process_manual_full_ms_swap(
                     asgn, full_ms_a, full_ms_b, ms_lookup_manual
                 )
+                _push_undo_snapshot(f"Full MS Swap: {full_ms_a} ↔ {full_ms_b}")
                 st.session_state.assignments = new_asgn
+                st.session_state.undo_notice = None
                 _record_changes_to_session(changes, new_asgn)
                 st.session_state.manual_editor_ver += 1
                 _persist_current_state()
@@ -5737,7 +5950,9 @@ def main():
                     new_asgn, changes, pend_dual = process_replacement_leave(
                         asgn, rep_leave_eng, rep_dict, zero_leader_name=st.session_state.zero_leader
                     )
+                    _push_undo_snapshot(f"Different-App Replace: {rep_leave_eng} → {rep_new_eng}")
                     st.session_state.assignments = new_asgn
+                    st.session_state.undo_notice = None
                     _record_changes_to_session(changes, new_asgn)
                     if pend_dual is not None:
                         st.session_state.unassigned.append(pend_dual)
