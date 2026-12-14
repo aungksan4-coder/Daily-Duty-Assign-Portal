@@ -156,6 +156,10 @@ def _persist_current_state():
             else None
         ),
         "cs_swap_notice": st.session_state.get("cs_swap_notice"),
+        "latest_changed_ms": st.session_state.get("latest_changed_ms", []),
+        "all_changed_ms": st.session_state.get("all_changed_ms", []),
+        "changed_eng_badges": st.session_state.get("changed_eng_badges", {}),
+        "pending_dual_origin_ms": st.session_state.get("pending_dual_origin_ms", []),
     }
     sig = hashlib.md5(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -1469,7 +1473,7 @@ def run_auto_assignment(
 # ==========================================
 # POST-ASSIGNMENT: SIMPLE LEAVE REBALANCE
 # ==========================================
-def process_simple_leave(assignments, leave_eng_name):
+def process_simple_leave(assignments, leave_eng_name, auto_rebalance=True):
     """
     Removes leave_eng_name and rebalances the affected MS:
     1. If affected MS drops to < 5 (e.g. 5->4 or 4->3) and is NOT a Leader:
@@ -1512,7 +1516,7 @@ def process_simple_leave(assignments, leave_eng_name):
     )
 
     # Rebalance only if affected MS is non-Leader and dropped below 5 (e.g. 4 or 3)
-    if rec_aff["ms"]["Role"] != "Leader" and new_cnt < 5:
+    if auto_rebalance and rec_aff["ms"]["Role"] != "Leader" and new_cnt < 5:
         target_city = rec_aff["city_group"]
         target_app = rec_aff["app"]
         aff_areas = [e["Area"] for e in rec_aff["engineers"]]
@@ -1611,6 +1615,110 @@ def process_simple_leave(assignments, leave_eng_name):
 # ==========================================
 # POST-ASSIGNMENT: REPLACEMENT LEAVE + SWAP
 # ==========================================
+def process_manual_same_app_replace(assignments, leave_eng_name, replace_eng_dict):
+    """
+    Directly replaces leave_eng_name in-place on their current MS with replace_eng_dict (Same App).
+    Returns (updated_assignments, changes_list).
+    """
+    asgn = copy.deepcopy(assignments)
+    changes = []
+
+    orig_ms = None
+    orig_eng = None
+    orig_idx = None
+    for ms_name, rec in asgn.items():
+        for i, e in enumerate(rec["engineers"]):
+            if e["Engineer List"] == leave_eng_name:
+                orig_ms = ms_name
+                orig_eng = e
+                orig_idx = i
+                break
+        if orig_ms:
+            break
+
+    if not orig_ms:
+        return asgn, [{"Type": "Error", "Note": f"{leave_eng_name} ကို လက်ရှိ Assign ထဲတွင် မတွေ့ပါ။"}]
+
+    rec_orig = asgn[orig_ms]
+    rec_orig["engineers"][orig_idx] = replace_eng_dict
+    _sync_ms_primary_meta(rec_orig)
+
+    changes.append(
+        {
+            "Type": "🔄 Same-App Replace",
+            "Engineer": f"{leave_eng_name} → {replace_eng_dict['Engineer List']}",
+            "Area": f"{orig_eng['Area']} → {replace_eng_dict['Area']}",
+            "App": replace_eng_dict["App"],
+            "From MS": orig_ms,
+            "To MS": orig_ms,
+            "Note": f"Drag & Drop Table မှ App တူ ({replace_eng_dict['App']}) တိုက်ရိုက် အစားထိုးပြီးပါပြီ။",
+        }
+    )
+    return asgn, changes
+
+
+def extract_changed_ms_and_badges(changes, assignments):
+    """
+    Extracts ordered unique MS names touched by `changes` (that exist in `assignments`)
+    plus visual tags for newly replaced/swapped/moved engineers for the Changed-Only Static Color Table.
+    """
+    touched_ms = []
+    eng_badges = {}
+
+    for ch in changes or []:
+        for col in ("From MS", "To MS"):
+            m = ch.get(col)
+            if m and m in assignments and m not in touched_ms:
+                touched_ms.append(m)
+
+        ctype = str(ch.get("Type", ""))
+        eng_field = str(ch.get("Engineer", "")).strip()
+        if not eng_field or eng_field == "-":
+            continue
+        if "→" in eng_field:
+            new_eng = eng_field.split("→")[-1].strip()
+            if new_eng:
+                eng_badges[new_eng] = "🆕 Replaced"
+        elif ch.get("From MS") == "Replacement" or any(k in ctype for k in ("App-Matched", "Leader Any-Area", "Dual Exception")):
+            eng_badges[eng_field] = "🆕 Replaced"
+        elif "Swap" in ctype:
+            eng_badges[eng_field] = "🔄 Swapped"
+        elif any(k in ctype for k in ("Rebalanced", "Drag & Drop", "Manual Move", "Dual Load Relief")):
+            eng_badges[eng_field] = "➡️ Moved"
+
+    return touched_ms, eng_badges
+
+
+def _record_changes_to_session(changes, new_asgn, merge_with_pending_dual=False):
+    """Records changes into change_history and updates latest_changed_ms / all_changed_ms / changed_eng_badges."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    for ch in changes:
+        ch["Time"] = ts
+        st.session_state.change_history.insert(0, ch)
+
+    touched_ms, new_badges = extract_changed_ms_and_badges(changes, new_asgn)
+    if merge_with_pending_dual and st.session_state.get("pending_dual_origin_ms"):
+        merged = list(st.session_state.pending_dual_origin_ms)
+        for m in touched_ms:
+            if m not in merged:
+                merged.append(m)
+        touched_ms = merged
+        st.session_state.pending_dual_origin_ms = []
+
+    if touched_ms:
+        st.session_state.latest_changed_ms = touched_ms
+        all_list = list(st.session_state.get("all_changed_ms", []))
+        for m in touched_ms:
+            if m not in all_list:
+                all_list.append(m)
+        st.session_state.all_changed_ms = all_list
+
+    if new_badges:
+        cur_badges = dict(st.session_state.get("changed_eng_badges", {}))
+        cur_badges.update(new_badges)
+        st.session_state.changed_eng_badges = cur_badges
+
+
 def _refresh_dual_flag(rec):
     _refresh_ms_flags(rec)
 
@@ -2567,7 +2675,7 @@ def build_excel_export(assignments, unassigned):
 # ==========================================
 # HTML TABLE RENDERER (SCREENSHOT STYLE)
 # ==========================================
-def render_colored_assignment_html(ms_items, banner_label):
+def render_colored_assignment_html(ms_items, banner_label, extra_eng_tags=None, ms_color_map=None):
     if not ms_items:
         return "<p style='color:gray;'>No assignments in this category.</p>"
 
@@ -2594,7 +2702,10 @@ def render_colored_assignment_html(ms_items, banner_label):
     ]
 
     for idx, (ms_name, rec) in enumerate(ms_items):
-        bg, fg = MS_PALETTE[idx % len(MS_PALETTE)]
+        if ms_color_map and ms_name in ms_color_map:
+            bg, fg = ms_color_map[ms_name]
+        else:
+            bg, fg = MS_PALETTE[idx % len(MS_PALETTE)]
         engs = sorted(
             rec["engineers"],
             key=lambda e: (AREA_ORDER.get(e["Area"], 99), e["Engineer List"]),
@@ -2622,6 +2733,8 @@ def render_colored_assignment_html(ms_items, banner_label):
                 tags.append("🔀 DUAL")
             if e["City Group"] != rec["city_group"]:
                 tags.append(f"🌐 {e['City Group']}")
+            if extra_eng_tags and e["Engineer List"] in extra_eng_tags:
+                tags.append(extra_eng_tags[e["Engineer List"]])
             tag_str = " ".join(tags)
             html.append(
                 "<tr>"
@@ -2642,6 +2755,22 @@ def render_colored_assignment_html(ms_items, banner_label):
 
     html.append("</tbody></table>")
     return "".join(html)
+
+
+def _compute_tab_ms_color_map(asgn):
+    """Maps each MS Name to its exact (bg, fg) color from its main City/App tab."""
+    cmap = {}
+    for city_g in ("Mandalay", "Other City"):
+        for app_g in ("First Byte/Chatwoot", "G-Chat"):
+            items = [
+                (m, r)
+                for m, r in asgn.items()
+                if r["city_group"] == city_g and r["app"] == app_g
+            ]
+            sorted_it = _sort_ms_items_for_display(items)
+            for idx, (m_name, _) in enumerate(sorted_it):
+                cmap[m_name] = MS_PALETTE[idx % len(MS_PALETTE)]
+    return cmap
 
 
 def _sort_ms_items_for_display(ms_items):
@@ -2667,6 +2796,10 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     box-sizing: border-box;
     user-select: none;
     -webkit-user-select: none;
+  }
+  input, button, select {
+    user-select: text;
+    -webkit-user-select: text;
   }
   html, body {
     margin: 0;
@@ -2816,7 +2949,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
   .grid-header {
     display: grid;
-    grid-template-columns: 30px 2.1fr 2.1fr 1.05fr 1.55fr 1.45fr;
+    grid-template-columns: 30px 2.0fr 2.0fr 0.95fr 1.45fr 1.15fr 92px;
     background-color: #FFFF00;
     color: #000000;
     font-weight: 700;
@@ -2874,14 +3007,14 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
   .eng-row {
     display: grid;
-    grid-template-columns: 30px 2.1fr 2.1fr 1.05fr 1.55fr 1.45fr;
+    grid-template-columns: 30px 2.0fr 2.0fr 0.95fr 1.45fr 1.15fr 92px;
     border-bottom: 1px solid #333;
     cursor: grab;
     touch-action: none;
     transition: opacity 0.1s ease, filter 0.1s ease;
   }
   .eng-row:hover {
-    filter: brightness(0.95);
+    filter: brightness(0.96);
   }
   body.is-pointer-dragging,
   body.is-pointer-dragging * {
@@ -2898,7 +3031,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     filter: brightness(1.06);
   }
   .eng-row > div {
-    padding: 6px 6px;
+    padding: 5px 6px;
     text-align: center;
     border-right: 1px solid #333;
     display: flex;
@@ -2945,9 +3078,44 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     font-weight: 700;
     font-size: 12px;
   }
+  .action-cell {
+    background-color: #ffffff;
+    gap: 5px;
+    padding: 3px 4px !important;
+    cursor: default;
+  }
+  .row-act-btn {
+    border: 1px solid #bbb;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-size: 12px;
+    line-height: 1.3;
+    cursor: pointer;
+    background: #f8f9fb;
+    color: #111;
+    transition: all 0.12s ease;
+  }
+  .row-act-btn.replace-btn {
+    border-color: #3b82f6;
+    background: #eff6ff;
+    color: #1d4ed8;
+  }
+  .row-act-btn.replace-btn:hover {
+    background: #2563eb;
+    color: #ffffff;
+  }
+  .row-act-btn.leave-btn {
+    border-color: #ef4444;
+    background: #fef2f2;
+    color: #b91c1c;
+  }
+  .row-act-btn.leave-btn:hover {
+    background: #dc2626;
+    color: #ffffff;
+  }
   .empty-row {
     display: grid;
-    grid-template-columns: 30px 2.1fr 2.1fr 1.05fr 1.55fr 1.45fr;
+    grid-template-columns: 30px 2.0fr 2.0fr 0.95fr 1.45fr 1.15fr 92px;
     background-color: #f0f2f6;
     color: #555;
     font-style: italic;
@@ -2967,7 +3135,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
   .ms-sep {
     display: grid;
-    grid-template-columns: 30px 2.1fr 2.1fr 1.05fr 1.55fr 1.45fr;
+    grid-template-columns: 30px 2.0fr 2.0fr 0.95fr 1.45fr 1.15fr 92px;
     height: 9px;
     border-bottom: 1px solid #333;
   }
@@ -2977,7 +3145,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     border-right: 1px solid #333;
   }
   .ms-sep .sep-light {
-    grid-column: 4 / span 3;
+    grid-column: 4 / span 4;
     background-color: #f7f7f7;
   }
   .drag-ghost {
@@ -3006,8 +3174,8 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.28);
-    z-index: 999;
+    background: rgba(0, 0, 0, 0.32);
+    z-index: 25000;
     align-items: center;
     justify-content: center;
     color: #fff;
@@ -3017,12 +3185,178 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   .saving-overlay.show {
     display: flex;
   }
+
+  /* Inline Action Modal (Leave Remove & Same-App Replace) */
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 20, 32, 0.72);
+    z-index: 20000;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+  }
+  .modal-backdrop.open {
+    display: flex;
+  }
+  .modal-card {
+    background: #1b202c;
+    color: #f1f5f9;
+    border: 1px solid #3b4459;
+    border-radius: 10px;
+    width: 100%;
+    max-width: 470px;
+    max-height: 92%;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+    overflow: hidden;
+  }
+  .modal-card.light-theme {
+    background: #ffffff;
+    color: #111827;
+    border-color: #cbd5e1;
+  }
+  .modal-head {
+    padding: 11px 14px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .modal-close-x {
+    background: transparent;
+    border: none;
+    color: inherit;
+    font-size: 16px;
+    cursor: pointer;
+    padding: 2px 6px;
+    opacity: 0.75;
+  }
+  .modal-close-x:hover {
+    opacity: 1;
+  }
+  .modal-body {
+    padding: 12px 14px;
+    overflow-y: auto;
+    font-size: 13px;
+  }
+  .modal-info-box {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(59, 130, 246, 0.14);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    margin-bottom: 10px;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .modal-search {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: 1px solid #64748b;
+    background: #0f1420;
+    color: #f8fafc;
+    font-size: 13px;
+    margin-bottom: 8px;
+    outline: none;
+  }
+  .modal-card.light-theme .modal-search {
+    background: #ffffff;
+    color: #111827;
+    border-color: #94a3b8;
+  }
+  .modal-search:focus {
+    border-color: #3b82f6;
+  }
+  .cand-list {
+    max-height: 215px;
+    overflow-y: auto;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 6px;
+  }
+  .cand-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    cursor: pointer;
+    font-size: 12.5px;
+    transition: background 0.1s ease;
+  }
+  .cand-item:last-child {
+    border-bottom: none;
+  }
+  .cand-item:hover {
+    background: rgba(59, 130, 246, 0.18);
+  }
+  .cand-item.selected {
+    background: #2563eb;
+    color: #ffffff;
+    font-weight: 700;
+  }
+  .cand-badge {
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 10px;
+    background: rgba(148, 163, 184, 0.22);
+    white-space: nowrap;
+  }
+  .cand-item.selected .cand-badge {
+    background: rgba(255, 255, 255, 0.25);
+    color: #ffffff;
+  }
+  .modal-check-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    cursor: pointer;
+    padding: 6px 4px;
+  }
+  .modal-foot {
+    padding: 10px 14px;
+    border-top: 1px solid rgba(148, 163, 184, 0.25);
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .m-btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .m-btn.cancel {
+    background: transparent;
+    color: inherit;
+    border-color: rgba(148, 163, 184, 0.45);
+  }
+  .m-btn.primary {
+    background: #2563eb;
+    color: #ffffff;
+  }
+  .m-btn.primary:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .m-btn.danger {
+    background: #dc2626;
+    color: #ffffff;
+  }
 </style>
 </head>
 <body>
 <div class="board-wrap" id="boardWrap">
   <div class="hint-bar" id="hintBar">
-    <span>🖱️ <b>ဖိဆွဲချ (Drag &amp; Drop)</b> သို့မဟုတ် <b>Click တစ်ချက်နှိပ်ရွေး → Scroll ဆွဲ → ထည့်ချင်တဲ့ MS ပေါ် Click</b> နှိပ်ပြီး အလွယ်တကူ ပြောင်းနိုင်ပါသည်</span>
+    <span>🖱️ <b>Drag &amp; Drop / Click ရွှေ့</b> | <b>🔄</b> Same-App Replace | <b>❌</b> Leave Remove</span>
     <div class="hint-right">
       <label style="font-size:11px;">Height:
         <select id="heightSelect" class="height-select">
@@ -3044,10 +3378,23 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 </div>
+
+<!-- Inline Modal for Leave Remove & Same-App Replace -->
+<div class="modal-backdrop" id="actionModalBackdrop">
+  <div class="modal-card" id="actionModalCard">
+    <div class="modal-head">
+      <span id="modalTitle">Action</span>
+      <button type="button" class="modal-close-x" id="modalCloseX">✖</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-foot" id="modalFoot"></div>
+  </div>
+</div>
+
 <div class="scroll-indicator top" id="scrollIndTop">▲ အပေါ် Scroll တက်ရန် ဒီနားထိဆွဲတင်ပါ (Auto-Scroll Up)</div>
 <div class="scroll-indicator bottom" id="scrollIndBottom">▼ အောက် Scroll ဆင်းရန် ဒီနားထိဆွဲချပါ (Auto-Scroll Down)</div>
 <div class="drag-ghost" id="dragGhost"></div>
-<div class="saving-overlay" id="savingOverlay">⏳ MS Assign ပြောင်းနေပါသည်...</div>
+<div class="saving-overlay" id="savingOverlay">⏳ Update လုပ်နေပါသည်...</div>
 
 <script>
 (function() {
@@ -3080,8 +3427,11 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   let lastRenderSig = "";
   let currentBoardKey = "default";
   let groupsByMs = {};
+  let unassignedMaster = [];
   let parentListenersAttached = false;
   let usedPointerCapture = false;
+  let modalOpen = false;
+  let isLightTheme = false;
 
   const boardWrap = document.getElementById("boardWrap");
   const scrollBox = document.getElementById("boardScroll");
@@ -3094,6 +3444,13 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   const ghostEl = document.getElementById("dragGhost");
   const statusEl = document.getElementById("statusText");
   const overlayEl = document.getElementById("savingOverlay");
+
+  const modalBackdrop = document.getElementById("actionModalBackdrop");
+  const modalCard = document.getElementById("actionModalCard");
+  const modalTitle = document.getElementById("modalTitle");
+  const modalBody = document.getElementById("modalBody");
+  const modalFoot = document.getElementById("modalFoot");
+  const modalCloseX = document.getElementById("modalCloseX");
 
   function canAccessParent() {
     try {
@@ -3110,6 +3467,166 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function saveScrollPos() {
+    try {
+      sessionStorage.setItem("dnd_scroll_" + currentBoardKey, String(scrollBox.scrollTop));
+    } catch (err) {}
+  }
+
+  function emitComponentAction(payload) {
+    saveScrollPos();
+    closeActionModal();
+    clearPickedEng();
+    overlayEl.classList.add("show");
+    const evtId = String(Date.now()) + "_" + Math.random().toString(36).slice(2, 9);
+    sendMsg("streamlit:setComponentValue", {
+      value: Object.assign({ event_id: evtId }, payload),
+      dataType: "json"
+    });
+  }
+
+  function closeActionModal() {
+    modalOpen = false;
+    modalBackdrop.classList.remove("open");
+    modalBody.innerHTML = "";
+    modalFoot.innerHTML = "";
+  }
+
+  modalCloseX.addEventListener("click", closeActionModal);
+  modalBackdrop.addEventListener("click", function(e) {
+    if (e.target === modalBackdrop) closeActionModal();
+  });
+
+  function openLeaveModal(eng, msName) {
+    clearPickedEng();
+    modalOpen = true;
+    modalCard.classList.toggle("light-theme", isLightTheme);
+    modalTitle.textContent = "❌ Leave Engineer ဖယ်ရှားရန်";
+
+    modalBody.innerHTML =
+      "<div class='modal-info-box'>" +
+        "<b>Engineer:</b> " + escapeHtml(eng.name) + "<br/>" +
+        "<b>Current MS:</b> " + escapeHtml(msName) + " &nbsp;|&nbsp; <b>Area:</b> " + escapeHtml(eng.area) + " &nbsp;|&nbsp; <b>App:</b> " + escapeHtml(eng.app) +
+      "</div>" +
+      "<label class='modal-check-row'>" +
+        "<input type='checkbox' id='leaveAutoRebalanceChk' checked style='margin-top:2px; cursor:pointer;' />" +
+        "<span><b>⚖️ Auto-Rebalance လုပ်မည်</b><br/><span style='opacity:0.8; font-size:11.5px;'>(5→4 သို့မဟုတ် 4→3 ဖြစ်သွားပါက 6 ယောက် MS / Leader ဆီမှ 1 ယောက် Auto ပြန်ညှိပေးပါမည်)</span></span>" +
+      "</label>";
+
+    modalFoot.innerHTML =
+      "<button type='button' class='m-btn cancel' id='btnLeaveCancel'>Cancel</button>" +
+      "<button type='button' class='m-btn danger' id='btnLeaveConfirm'>❌ Confirm Leave Remove</button>";
+
+    document.getElementById("btnLeaveCancel").addEventListener("click", closeActionModal);
+    document.getElementById("btnLeaveConfirm").addEventListener("click", function() {
+      const autoReb = !!document.getElementById("leaveAutoRebalanceChk").checked;
+      statusEl.textContent = "Removing: " + eng.name;
+      emitComponentAction({
+        action: "leave_eng",
+        engineer: eng.name,
+        from_ms: msName,
+        auto_rebalance: autoReb
+      });
+    });
+
+    modalBackdrop.classList.add("open");
+  }
+
+  function openSameAppReplaceModal(eng, msName) {
+    clearPickedEng();
+    modalOpen = true;
+    modalCard.classList.toggle("light-theme", isLightTheme);
+    modalTitle.textContent = "🔄 Engineer Replace (Same App)";
+
+    const sameAppCands = (unassignedMaster || [])
+      .filter(function(c) { return c.app === eng.app; })
+      .sort(function(a, b) {
+        const aSameCity = a.city_group === eng.city_group ? 0 : 1;
+        const bSameCity = b.city_group === eng.city_group ? 0 : 1;
+        if (aSameCity !== bSameCity) return aSameCity - bSameCity;
+        const aSameArea = a.area === eng.area ? 0 : 1;
+        const bSameArea = b.area === eng.area ? 0 : 1;
+        if (aSameArea !== bSameArea) return aSameArea - bSameArea;
+        return a.name.localeCompare(b.name);
+      });
+
+    let selectedCandName = null;
+
+    modalBody.innerHTML =
+      "<div class='modal-info-box'>" +
+        "<b>ခွင့်ယူမည့်သူ:</b> " + escapeHtml(eng.name) + " (" + escapeHtml(msName) + ")<br/>" +
+        "<b>Area:</b> " + escapeHtml(eng.area) + " &nbsp;|&nbsp; <b>App:</b> " + escapeHtml(eng.app) + " (App တူသာ ပြထားပါသည်)" +
+      "</div>" +
+      "<input type='text' id='repSearchInput' class='modal-search' placeholder='🔍 အစားဝင်မည့် Engineer နာမည် သို့မဟုတ် Area ရိုက်ရှာပါ...' />" +
+      "<div class='cand-list' id='repCandList'></div>";
+
+    modalFoot.innerHTML =
+      "<button type='button' class='m-btn cancel' id='btnRepCancel'>Cancel</button>" +
+      "<button type='button' class='m-btn primary' id='btnRepConfirm' disabled>✅ Confirm Replace</button>";
+
+    const searchInput = document.getElementById("repSearchInput");
+    const listEl = document.getElementById("repCandList");
+    const confirmBtn = document.getElementById("btnRepConfirm");
+
+    function renderCandList(query) {
+      const q = (query || "").trim().toLowerCase();
+      const filtered = sameAppCands.filter(function(c) {
+        if (!q) return true;
+        return c.name.toLowerCase().includes(q) || c.area.toLowerCase().includes(q) || c.city_group.toLowerCase().includes(q);
+      });
+      listEl.innerHTML = "";
+      if (filtered.length === 0) {
+        listEl.innerHTML = "<div style='padding:14px; text-align:center; opacity:0.75; font-size:12px;'>App တူ (" + escapeHtml(eng.app) + ") လွတ်နေသော Engineer မတွေ့ပါ။</div>";
+        return;
+      }
+      filtered.forEach(function(c) {
+        const item = document.createElement("div");
+        item.className = "cand-item" + (selectedCandName === c.name ? " selected" : "");
+        const cityNote = c.city_group === eng.city_group ? c.area : (c.area + " • " + c.city_group);
+        item.innerHTML =
+          "<span>" + escapeHtml(c.name) + "</span>" +
+          "<span class='cand-badge'>" + escapeHtml(cityNote) + "</span>";
+        item.addEventListener("click", function() {
+          selectedCandName = c.name;
+          confirmBtn.disabled = false;
+          renderCandList(searchInput.value);
+        });
+        item.addEventListener("dblclick", function() {
+          selectedCandName = c.name;
+          statusEl.textContent = "Replacing: " + eng.name + " → " + c.name;
+          emitComponentAction({
+            action: "replace_same_app",
+            leave_eng: eng.name,
+            from_ms: msName,
+            replace_eng: c.name
+          });
+        });
+        listEl.appendChild(item);
+      });
+    }
+
+    searchInput.addEventListener("input", function() {
+      renderCandList(searchInput.value);
+    });
+    document.getElementById("btnRepCancel").addEventListener("click", closeActionModal);
+    confirmBtn.addEventListener("click", function() {
+      if (!selectedCandName) return;
+      statusEl.textContent = "Replacing: " + eng.name + " → " + selectedCandName;
+      emitComponentAction({
+        action: "replace_same_app",
+        leave_eng: eng.name,
+        from_ms: msName,
+        replace_eng: selectedCandName
+      });
+    });
+
+    renderCandList("");
+    modalBackdrop.classList.add("open");
+    setTimeout(function() {
+      try { searchInput.focus(); } catch (err) {}
+    }, 40);
   }
 
   function applyHeightMode(mode) {
@@ -3202,23 +3719,12 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
 
   function commitMove(engName, fromMs, toMs) {
     if (!engName || !toMs || fromMs === toMs) return;
-    clearPickedEng();
-    try {
-      sessionStorage.setItem("dnd_scroll_" + currentBoardKey, String(scrollBox.scrollTop));
-    } catch (err) {}
-    overlayEl.classList.add("show");
     statusEl.textContent = "Moved " + engName + " → " + toMs;
-
-    const evtId = String(Date.now()) + "_" + Math.random().toString(36).slice(2, 9);
-    sendMsg("streamlit:setComponentValue", {
-      value: {
-        event_id: evtId,
-        action: "move_eng",
-        engineer: engName,
-        from_ms: fromMs,
-        to_ms: toMs
-      },
-      dataType: "json"
+    emitComponentAction({
+      action: "move_eng",
+      engineer: engName,
+      from_ms: fromMs,
+      to_ms: toMs
     });
   }
 
@@ -3353,7 +3859,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
 
   function handleWheelEvent(e) {
-    if (!activeDrag) return;
+    if (!activeDrag || modalOpen) return;
     e.preventDefault();
     e.stopPropagation();
     let dy = e.deltaY || 0;
@@ -3450,7 +3956,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
 
   function onParentPointerMove(e) {
-    if (!pendingDrag && !activeDrag) return;
+    if (modalOpen || (!pendingDrag && !activeDrag)) return;
     try {
       const fRect = window.frameElement.getBoundingClientRect();
       handlePointerMoveCoords(e.clientX - fRect.left, e.clientY - fRect.top, e);
@@ -3466,7 +3972,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
 
   function onParentWheel(e) {
-    if (!activeDrag) return;
+    if (!activeDrag || modalOpen) return;
     handleWheelEvent(e);
   }
 
@@ -3495,7 +4001,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }
 
   function handlePointerMoveCoords(cx, cy, rawEvent) {
-    if (!pendingDrag && !activeDrag) return;
+    if (modalOpen || (!pendingDrag && !activeDrag)) return;
     pointerX = cx;
     pointerY = cy;
 
@@ -3589,7 +4095,6 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
       }
       return;
     }
-    // Clicked a DIFFERENT MS block while an engineer is selected -> Move immediately!
     commitMove(pickedEng.engineer, pickedEng.from_ms, engInfo.from_ms);
   }
 
@@ -3598,6 +4103,10 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
   }, { capture: true, passive: false });
 
   window.addEventListener("pointerup", function() {
+    if (modalOpen) {
+      pendingDrag = null;
+      return;
+    }
     if (activeDrag) {
       finishDrag(true);
     } else if (pendingDrag) {
@@ -3617,11 +4126,12 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
 
   window.addEventListener("keydown", function(e) {
     if (e.key === "Escape") {
+      if (modalOpen) { closeActionModal(); return; }
       if (activeDrag) finishDrag(false);
       if (pickedEng) clearPickedEng();
       return;
     }
-    if (!activeDrag) return;
+    if (!activeDrag || modalOpen) return;
     if (e.key === "ArrowDown" || e.key === "PageDown") {
       e.preventDefault();
       applyWheelDelta(e.key === "PageDown" ? 220 : 60);
@@ -3640,18 +4150,16 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     const groups = args.groups || [];
     const bannerLabel = args.banner_label || "MS Name";
     const showGroupInfo = !!args.show_group_info;
+    unassignedMaster = args.unassigned_master || [];
     currentBoardKey = args.board_key || bannerLabel;
 
+    isLightTheme = !!(theme && theme.base === "light");
     const hintBar = document.getElementById("hintBar");
-    if (theme && theme.base === "light") {
-      hintBar.classList.add("light-theme");
-    } else {
-      hintBar.classList.remove("light-theme");
-    }
+    hintBar.classList.toggle("light-theme", isLightTheme);
 
     overlayEl.classList.remove("show");
 
-    const sig = JSON.stringify({ groups, bannerLabel, showGroupInfo });
+    const sig = JSON.stringify({ groups, bannerLabel, showGroupInfo, unassignedMaster });
     if (sig === lastRenderSig) {
       updateHeight();
       return;
@@ -3659,6 +4167,7 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
     lastRenderSig = sig;
     groupsByMs = {};
     clearPickedEng();
+    closeActionModal();
 
     const prevScrollTop = scrollBox.scrollTop;
     const board = document.getElementById("board");
@@ -3672,7 +4181,8 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
       "<div>" + escapeHtml(bannerLabel) + "</div>" +
       "<div>Area</div>" +
       "<div>App</div>" +
-      "<div>Tag</div>";
+      "<div>Tag</div>" +
+      "<div>Action</div>";
     board.appendChild(header);
 
     groups.forEach((grp) => {
@@ -3704,7 +4214,8 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
           "<div style='font-weight:700;'>" + escapeHtml(roleIcon + grp.ms_name) + " (" + escapeHtml(grp.role) + " - " + escapeHtml(grp.region) + ") " + groupBadge + "</div>" +
           "<div>-</div>" +
           "<div>" + escapeHtml(grp.app) + "</div>" +
-          "<div>Standby / 0</div>";
+          "<div>Standby / 0</div>" +
+          "<div>-</div>";
 
         emptyRow.addEventListener("click", function() {
           if (pickedEng && pickedEng.from_ms !== grp.ms_name) {
@@ -3729,10 +4240,35 @@ DRAG_BOARD_HTML = r"""<!DOCTYPE html>
             "</div>" +
             "<div class='white-cell'>" + escapeHtml(eng.area) + "</div>" +
             "<div class='white-cell'>" + escapeHtml(eng.app) + "</div>" +
-            "<div class='tag-cell'>" + escapeHtml(eng.tag || "") + "</div>";
+            "<div class='tag-cell'>" + escapeHtml(eng.tag || "") + "</div>" +
+            "<div class='action-cell'>" +
+              "<button type='button' class='row-act-btn replace-btn' title='Engineer Replace (Same App)'>🔄</button>" +
+              "<button type='button' class='row-act-btn leave-btn' title='Leave Engineer ဖယ်ရှားရန်'>❌</button>" +
+            "</div>";
+
+          const repBtn = row.querySelector(".replace-btn");
+          const lvBtn = row.querySelector(".leave-btn");
+          const actCell = row.querySelector(".action-cell");
+
+          [actCell, repBtn, lvBtn].forEach(function(el) {
+            el.addEventListener("pointerdown", function(e) {
+              e.stopPropagation();
+            });
+          });
+
+          repBtn.addEventListener("click", function(e) {
+            e.stopPropagation();
+            openSameAppReplaceModal(eng, grp.ms_name);
+          });
+
+          lvBtn.addEventListener("click", function(e) {
+            e.stopPropagation();
+            openLeaveModal(eng, grp.ms_name);
+          });
 
           row.addEventListener("pointerdown", function(e) {
-            if (e.button !== 0) return;
+            if (e.button !== 0 || modalOpen) return;
+            if (e.target && e.target.closest(".action-cell")) return;
             e.preventDefault();
             pointerX = e.clientX;
             pointerY = e.clientY;
@@ -3874,14 +4410,22 @@ def _build_drag_groups_payload(sorted_items):
     return groups
 
 
-def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup, show_group_info=False):
-    """Renders Static Color Table (default) or Interactive Mouse Drag & Drop Color Table (for editing)."""
+def render_tab_with_drag_and_table(
+    asgn,
+    items,
+    banner_label,
+    tab_key,
+    ms_lookup,
+    eng_df=None,
+    bad_map=None,
+    show_group_info=False,
+):
+    """Renders Static Color Table (default) or Interactive Mouse Drag & Drop Table (with Leave & Same-App Replace)."""
     if not items:
         st.info("ဒီ Category ထဲတွင် Assign ချထားသော MS မရှိသေးပါ။")
         return
 
     if show_group_info:
-        # Sort across all tabs: City Group -> App -> Primary Area -> MS Name
         sorted_items = sorted(
             items,
             key=lambda it: (
@@ -3898,7 +4442,7 @@ def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup
 
     view_mode = st.radio(
         "View Mode",
-        ["🎨 Static Color Table (Copy Text)", "🖱️ Drag & Drop Table (Edit / ဖိဆွဲချိန်း)"],
+        ["🎨 Static Color Table (Copy Text)", "🖱️ Drag & Drop Table (Edit / Leave / Same-App Replace)"],
         index=0,
         horizontal=True,
         key=f"view_mode_{tab_key}",
@@ -3909,12 +4453,31 @@ def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup
         st.markdown(render_colored_assignment_html(sorted_items, banner_label), unsafe_allow_html=True)
         return
 
+    # Build unassigned master engineers list for inline Same-App Replace modal
+    unassigned_master_payload = []
+    if eng_df is not None:
+        assigned_names_now = {
+            e["Engineer List"] for r in asgn.values() for e in r["engineers"]
+        }
+        for _, row_e in eng_df.iterrows():
+            en = row_e["Engineer List"]
+            if en not in assigned_names_now:
+                unassigned_master_payload.append(
+                    {
+                        "name": en,
+                        "area": row_e["Area"],
+                        "city_group": get_city_group(row_e["Area"]),
+                        "app": row_e["App"],
+                    }
+                )
+
     drag_board = _get_drag_board_component(DRAG_BOARD_HASH)
     groups_payload = _build_drag_groups_payload(sorted_items)
     drag_event = drag_board(
         groups=groups_payload,
         banner_label=banner_label,
         show_group_info=show_group_info,
+        unassigned_master=unassigned_master_payload,
         board_key=tab_key,
         key=f"native_dnd_{tab_key}",
         default=None,
@@ -3926,7 +4489,9 @@ def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup
         and drag_event.get("event_id") != st.session_state.last_drag_event_id
     ):
         st.session_state.last_drag_event_id = drag_event["event_id"]
-        if drag_event.get("action") == "move_eng":
+        act = drag_event.get("action")
+
+        if act == "move_eng":
             eng_name = drag_event.get("engineer")
             to_ms = drag_event.get("to_ms")
             if eng_name and to_ms:
@@ -3937,13 +4502,54 @@ def render_tab_with_drag_and_table(asgn, items, banner_label, tab_key, ms_lookup
                     for ch in changes:
                         ch["Type"] = "🖱️ Drag & Drop"
                     st.session_state.assignments = new_asgn
-                    ts = datetime.now().strftime("%H:%M:%S")
-                    for ch in changes:
-                        ch["Time"] = ts
-                        st.session_state.change_history.insert(0, ch)
+                    _record_changes_to_session(changes, new_asgn)
                     st.session_state.manual_editor_ver += 1
                     _persist_current_state()
                     st.rerun()
+
+        elif act == "leave_eng":
+            eng_name = drag_event.get("engineer")
+            auto_reb = bool(drag_event.get("auto_rebalance", True))
+            if eng_name:
+                new_asgn, changes = process_simple_leave(
+                    asgn, eng_name, auto_rebalance=auto_reb
+                )
+                if changes:
+                    st.session_state.assignments = new_asgn
+                    _record_changes_to_session(changes, new_asgn)
+                    st.session_state.manual_editor_ver += 1
+                    _persist_current_state()
+                    st.rerun()
+
+        elif act == "replace_same_app":
+            leave_eng = drag_event.get("leave_eng")
+            replace_eng = drag_event.get("replace_eng")
+            if leave_eng and replace_eng and eng_df is not None:
+                eng_lookup_full = eng_df.set_index("Engineer List").to_dict("index")
+                if replace_eng in eng_lookup_full:
+                    info = eng_lookup_full[replace_eng]
+                    bmap = bad_map or {}
+                    rep_dict = {
+                        "Engineer List": replace_eng,
+                        "Area": info["Area"],
+                        "City Group": get_city_group(info["Area"]),
+                        "App": info["App"],
+                        "Is Bad": replace_eng in bmap,
+                        "Is Car Share": replace_eng in st.session_state.car_share_set,
+                        "Bad Priorities": order_bad_priorities_leader_last(
+                            bmap.get(replace_eng, []),
+                            ms_lookup,
+                        ),
+                    }
+                    new_asgn, changes = process_manual_same_app_replace(
+                        asgn, leave_eng, rep_dict
+                    )
+                    if changes:
+                        st.session_state.assignments = new_asgn
+                        _record_changes_to_session(changes, new_asgn)
+                        st.session_state.manual_editor_ver += 1
+                        _persist_current_state()
+                        st.rerun()
 
 
 # ==========================================
@@ -3968,6 +4574,10 @@ def main():
         ("car_share_set", set()),
         ("last_applied_car_share", None),
         ("cs_swap_notice", None),
+        ("latest_changed_ms", []),
+        ("all_changed_ms", []),
+        ("changed_eng_badges", {}),
+        ("pending_dual_origin_ms", []),
         ("_hydrated_from_disk", False),
         ("_last_saved_sig", ""),
         ("_last_saved_time", None),
@@ -3994,6 +4604,10 @@ def main():
             lac = saved.get("last_applied_car_share")
             st.session_state.last_applied_car_share = tuple(lac) if isinstance(lac, list) else None
             st.session_state.cs_swap_notice = saved.get("cs_swap_notice")
+            st.session_state.latest_changed_ms = saved.get("latest_changed_ms", [])
+            st.session_state.all_changed_ms = saved.get("all_changed_ms", [])
+            st.session_state.changed_eng_badges = saved.get("changed_eng_badges", {})
+            st.session_state.pending_dual_origin_ms = saved.get("pending_dual_origin_ms", [])
             st.session_state._last_saved_time = saved.get("saved_at")
 
             st.session_state.saved_eng_upload_names = saved.get("saved_eng_upload_names", [])
@@ -4626,6 +5240,10 @@ def main():
         st.session_state.zero_leader = zl
         st.session_state.warnings = warns
         st.session_state.change_history = []
+        st.session_state.latest_changed_ms = []
+        st.session_state.all_changed_ms = []
+        st.session_state.changed_eng_badges = {}
+        st.session_state.pending_dual_origin_ms = []
         st.session_state.pending_replace_dual = None
         st.session_state.manual_editor_ver += 1
         _persist_current_state()
@@ -4824,10 +5442,7 @@ def main():
                     )
                     st.session_state.assignments = new_asgn
                     st.session_state.unassigned = new_unassigned
-                    ts = datetime.now().strftime("%H:%M:%S")
-                    for ch in dual_changes:
-                        ch["Time"] = ts
-                        st.session_state.change_history.insert(0, ch)
+                    _record_changes_to_session(dual_changes, new_asgn, merge_with_pending_dual=True)
                     st.session_state.manual_editor_ver += 1
                     _persist_current_state()
                     st.rerun()
@@ -4868,10 +5483,7 @@ def main():
                         all_relief.extend(r_ch)
                     if all_relief:
                         st.session_state.assignments = cur_a
-                        ts = datetime.now().strftime("%H:%M:%S")
-                        for ch in all_relief:
-                            ch["Time"] = ts
-                            st.session_state.change_history.insert(0, ch)
+                        _record_changes_to_session(all_relief, cur_a)
                         st.session_state.manual_editor_ver += 1
                         _persist_current_state()
                         st.rerun()
@@ -4900,7 +5512,7 @@ def main():
                 for m, r in asgn.items()
                 if r["city_group"] == "Mandalay" and r["app"] == "First Byte/Chatwoot"
             ]
-            render_tab_with_drag_and_table(asgn, items, "MDY CW", "mdy_cw", ms_lookup_tabs)
+            render_tab_with_drag_and_table(asgn, items, "MDY CW", "mdy_cw", ms_lookup_tabs, eng_df=eng_df, bad_map=bad_map)
 
         with tab2:
             items = [
@@ -4908,7 +5520,7 @@ def main():
                 for m, r in asgn.items()
                 if r["city_group"] == "Mandalay" and r["app"] == "G-Chat"
             ]
-            render_tab_with_drag_and_table(asgn, items, "MDY G-Chat", "mdy_gc", ms_lookup_tabs)
+            render_tab_with_drag_and_table(asgn, items, "MDY G-Chat", "mdy_gc", ms_lookup_tabs, eng_df=eng_df, bad_map=bad_map)
 
         with tab3:
             items = [
@@ -4916,7 +5528,7 @@ def main():
                 for m, r in asgn.items()
                 if r["city_group"] == "Other City" and r["app"] == "First Byte/Chatwoot"
             ]
-            render_tab_with_drag_and_table(asgn, items, "Other City CW", "oc_cw", ms_lookup_tabs)
+            render_tab_with_drag_and_table(asgn, items, "Other City CW", "oc_cw", ms_lookup_tabs, eng_df=eng_df, bad_map=bad_map)
 
         with tab4:
             items = [
@@ -4924,12 +5536,12 @@ def main():
                 for m, r in asgn.items()
                 if r["city_group"] == "Other City" and r["app"] == "G-Chat"
             ]
-            render_tab_with_drag_and_table(asgn, items, "Other City G-Chat", "oc_gc", ms_lookup_tabs)
+            render_tab_with_drag_and_table(asgn, items, "Other City G-Chat", "oc_gc", ms_lookup_tabs, eng_df=eng_df, bad_map=bad_map)
 
         with tab_all:
             all_items = list(asgn.items())
             render_tab_with_drag_and_table(
-                asgn, all_items, "All On-Duty MS", "all_ms", ms_lookup_tabs, show_group_info=True
+                asgn, all_items, "All On-Duty MS", "all_ms", ms_lookup_tabs, eng_df=eng_df, bad_map=bad_map, show_group_info=True
             )
 
         with tab5:
@@ -5026,10 +5638,7 @@ def main():
                     asgn, full_ms_a, full_ms_b, ms_lookup_manual
                 )
                 st.session_state.assignments = new_asgn
-                ts = datetime.now().strftime("%H:%M:%S")
-                for ch in changes:
-                    ch["Time"] = ts
-                    st.session_state.change_history.insert(0, ch)
+                _record_changes_to_session(changes, new_asgn)
                 st.session_state.manual_editor_ver += 1
                 _persist_current_state()
                 st.rerun()
@@ -5050,74 +5659,68 @@ def main():
                 )
 
         # ------------------------------------------
-        # STEP 3: POST-ASSIGNMENT LEAVE & REPLACEMENT
+        # STEP 3: ENGINEER REPLACE (DIFFERENT APP ONLY)
         # ------------------------------------------
         st.divider()
-        st.subheader("3️⃣ Assign ချပြီးနောက် Leave / Replacement Leave ပြင်ဆင်ရန်")
+        st.subheader("3️⃣ 🔄 Engineer Replace (Different App)")
+        st.caption(
+            "App မတူသော Engineer အစားထိုးရန်အတွက် သုံးပါ (Leave ဖယ်ရှားခြင်း နှင့် Same-App Replace ကို အပေါ်က Drag & Drop Table တွင် တိုက်ရိုက်လုပ်နိုင်ပါသည်)။ "
+            "Save လုပ်ပြီးပါက ပြောင်းလဲသွားသော List Only ကို အောက်တွင် Photo ရိုက်ရန် Static Color Table ဖြင့် ပြပေးပါမည်။"
+        )
 
         assigned_eng_map = {}
         for ms_name, rec in asgn.items():
             for e in rec["engineers"]:
                 assigned_eng_map[e["Engineer List"]] = (ms_name, e)
         assigned_eng_names = sorted(assigned_eng_map.keys())
+        eng_lookup_full = eng_df.set_index("Engineer List").to_dict("index")
 
-        leave_tab1, leave_tab2 = st.tabs(
-            ["🚶‍♂️ Simple Leave (ခွင့်ယူ / Rebalance)", "🔄 Replacement Leave (အစားထိုး / Auto Swap)"]
-        )
-
-        with leave_tab1:
-            st.caption(
-                "Engineer ခွင့်ယူသွားပါက List မှ ဖယ်ရှားပြီး ကျန် MS (ဥပမာ 5→4 ဖြစ်သွားလျှင်) ကို 6 ယောက်ကိုင်ထားသော MS သို့မဟုတ် Leader ဆီမှ 1 ယောက် Auto ပြန်ညှိပေးပါမည်။"
-            )
-            lc1, lc2 = st.columns([3, 1])
-            with lc1:
-                leave_select = st.selectbox(
-                    "Leave Engineer ရွေးပါ",
-                    options=assigned_eng_names,
-                    format_func=lambda x: f"{x}  —  [MS: {assigned_eng_map[x][0]} | {assigned_eng_map[x][1]['Area']} | {assigned_eng_map[x][1]['App']}]",
-                    key="simple_leave_select",
-                )
-            with lc2:
-                st.write("")
-                st.write("")
-                if st.button("Apply Leave & Rebalance", type="primary", use_container_width=True):
-                    new_asgn, changes = process_simple_leave(asgn, leave_select)
-                    st.session_state.assignments = new_asgn
-                    ts = datetime.now().strftime("%H:%M:%S")
-                    for ch in changes:
-                        ch["Time"] = ts
-                        st.session_state.change_history.insert(0, ch)
-                    st.session_state.manual_editor_ver += 1
-                    _persist_current_state()
-                    st.rerun()
-
-        with leave_tab2:
-            st.caption(
-                "Leaving Engineer နေရာတွင် Replacement Engineer အစားထိုးပေးပါမည်။ App မတူပါက App တူအချင်းချင်း Auto Swap/Rebalance လုပ်ပေးပြီး မရတော့မှ Dual MS ရွေးခိုင်းပါမည်။"
-            )
-            unassigned_master_engs = sorted(
-                [e for e in eng_df["Engineer List"].tolist() if e not in assigned_eng_map]
-            )
+        if assigned_eng_names:
             rc1, rc2, rc3 = st.columns([2, 2, 1])
             with rc1:
                 rep_leave_eng = st.selectbox(
                     "ခွင့်ယူမည့် Engineer (Current List)",
                     options=assigned_eng_names,
-                    format_func=lambda x: f"{x} ({assigned_eng_map[x][0]} | {assigned_eng_map[x][1]['App']})",
+                    format_func=lambda x: f"{x} ({assigned_eng_map[x][0]} | {assigned_eng_map[x][1]['Area']} | {assigned_eng_map[x][1]['App']})",
                     key="rep_leave_sel",
                 )
+
+            leave_app = assigned_eng_map[rep_leave_eng][1]["App"]
+            diff_app_unassigned = sorted(
+                [
+                    e
+                    for e in eng_df["Engineer List"].tolist()
+                    if e not in assigned_eng_map and eng_lookup_full[e]["App"] != leave_app
+                ]
+            )
+
             with rc2:
-                eng_lookup_full = eng_df.set_index("Engineer List").to_dict("index")
-                rep_new_eng = st.selectbox(
-                    "အစားဝင်မည့် Engineer (Replacement)",
-                    options=unassigned_master_engs,
-                    format_func=lambda x: f"{x} ({eng_lookup_full[x]['Area']} | {eng_lookup_full[x]['App']})",
-                    key="rep_new_sel",
-                )
+                if diff_app_unassigned:
+                    rep_new_eng = st.selectbox(
+                        f"အစားဝင်မည့် Engineer (Different App — {leave_app} မဟုတ်သူ)",
+                        options=diff_app_unassigned,
+                        format_func=lambda x: f"{x} ({eng_lookup_full[x]['Area']} | {eng_lookup_full[x]['App']})",
+                        key="rep_new_diff_sel",
+                    )
+                else:
+                    rep_new_eng = None
+                    st.selectbox(
+                        "အစားဝင်မည့် Engineer (Different App)",
+                        options=["(App မတူသော လွတ်နေသည့် Engineer မရှိပါ)"],
+                        disabled=True,
+                        key="rep_new_diff_empty",
+                    )
+
             with rc3:
                 st.write("")
                 st.write("")
-                if st.button("Apply Replacement", type="primary", use_container_width=True):
+                if st.button(
+                    "💾 Save Replacement",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=(not rep_leave_eng or not rep_new_eng),
+                    key="btn_apply_diff_app_replace",
+                ):
                     info = eng_lookup_full[rep_new_eng]
                     rep_dict = {
                         "Engineer List": rep_new_eng,
@@ -5135,33 +5738,85 @@ def main():
                         asgn, rep_leave_eng, rep_dict, zero_leader_name=st.session_state.zero_leader
                     )
                     st.session_state.assignments = new_asgn
+                    _record_changes_to_session(changes, new_asgn)
                     if pend_dual is not None:
                         st.session_state.unassigned.append(pend_dual)
-                    ts = datetime.now().strftime("%H:%M:%S")
-                    for ch in changes:
-                        ch["Time"] = ts
-                        st.session_state.change_history.insert(0, ch)
+                        st.session_state.pending_dual_origin_ms = list(st.session_state.latest_changed_ms)
                     st.session_state.manual_editor_ver += 1
                     _persist_current_state()
                     st.rerun()
 
         # ------------------------------------------
-        # CHANGE LOG (ONLY CHANGED / REASSIGNED ROWS)
+        # CHANGED LIST ONLY — STATIC COLOR TABLE (FOR PHOTO / SCREENSHOT)
+        # ------------------------------------------
+        latest_changed_valid = [m for m in st.session_state.get("latest_changed_ms", []) if m in asgn]
+        all_changed_valid = [m for m in st.session_state.get("all_changed_ms", []) if m in asgn]
+
+        if latest_changed_valid or all_changed_valid:
+            st.divider()
+            st.subheader("📸 ပြောင်းလဲသွားသော List Only (Photo ရိုက်ရန် — Static Color Table)")
+
+            ct_col1, ct_col2 = st.columns([3, 1])
+            with ct_col1:
+                changed_scope = st.radio(
+                    "ပြမည့် Changed List",
+                    [
+                        f"📸 နောက်ဆုံးပြောင်းလဲမှုသာ (Latest Save — {len(latest_changed_valid)} MS)",
+                        f"📸 ပြောင်းထားသမျှ MS အားလုံး (All Changed — {len(all_changed_valid)} MS)",
+                    ],
+                    index=0,
+                    horizontal=True,
+                    key="changed_static_table_scope",
+                    label_visibility="collapsed",
+                )
+            with ct_col2:
+                if st.button("🧹 Clear Changed Table", use_container_width=True, key="btn_clear_changed_static"):
+                    st.session_state.latest_changed_ms = []
+                    st.session_state.all_changed_ms = []
+                    st.session_state.changed_eng_badges = {}
+                    st.session_state.pending_dual_origin_ms = []
+                    _persist_current_state()
+                    st.rerun()
+
+            chosen_ms_names = (
+                latest_changed_valid
+                if changed_scope.startswith("📸 နောက်ဆုံး")
+                else all_changed_valid
+            )
+            changed_items = [(m, asgn[m]) for m in chosen_ms_names if m in asgn]
+
+            if changed_items:
+                ms_cmap = _compute_tab_ms_color_map(asgn)
+                st.markdown(
+                    render_colored_assignment_html(
+                        changed_items,
+                        "Changed MS",
+                        extra_eng_tags=st.session_state.get("changed_eng_badges", {}),
+                        ms_color_map=ms_cmap,
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+        # ------------------------------------------
+        # CHANGE LOG (DETAILED HISTORY TABLE)
         # ------------------------------------------
         if st.session_state.change_history:
             st.divider()
-            st.subheader("📌 ပြောင်းလဲသွားသော Assign စာရင်း (Changed / Rebalanced Only)")
-            ch_df = pd.DataFrame(st.session_state.change_history)
-            cols_order = [
-                c
-                for c in ["Time", "Type", "Engineer", "Area", "App", "From MS", "To MS", "Note"]
-                if c in ch_df.columns
-            ]
-            st.dataframe(ch_df[cols_order], use_container_width=True, hide_index=True)
-            if st.button("🗑️ Change Log ရှင်းမည်"):
-                st.session_state.change_history = []
-                _persist_current_state()
-                st.rerun()
+            with st.expander(
+                f"📌 ပြောင်းလဲမှု မှတ်တမ်းအသေးစိတ် (Change Log — {len(st.session_state.change_history)} Rows)",
+                expanded=False,
+            ):
+                ch_df = pd.DataFrame(st.session_state.change_history)
+                cols_order = [
+                    c
+                    for c in ["Time", "Type", "Engineer", "Area", "App", "From MS", "To MS", "Note"]
+                    if c in ch_df.columns
+                ]
+                st.dataframe(ch_df[cols_order], use_container_width=True, hide_index=True)
+                if st.button("🗑️ Change Log ရှင်းမည်"):
+                    st.session_state.change_history = []
+                    _persist_current_state()
+                    st.rerun()
 
 
     # Auto-save any input changes (even before clicking Auto Assign)
