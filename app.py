@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -33,6 +33,12 @@ DEFAULT_GSHEET_MS_TAB = "MS Data"
 DEFAULT_GSHEET_BAD_TAB = "Bad Eng"
 
 MAX_UNDO_STEPS = 25
+MMT_TZ = timezone(timedelta(hours=6, minutes=30))
+
+
+def now_mmt() -> datetime:
+    """Returns current datetime in Myanmar Time (UTC+06:30 / Asia/Yangon)."""
+    return datetime.now(MMT_TZ)
 
 MDY_AREAS = {"Zone-1", "Zone-2", "Zone-3", "FiberOps"}
 AREA_ORDER = {
@@ -88,7 +94,7 @@ def save_portal_state(payload: dict) -> bool:
     tmp_path = path + ".tmp"
     try:
         data_to_save = copy.deepcopy(payload)
-        data_to_save["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        data_to_save["saved_at"] = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data_to_save, f, ensure_ascii=False)
         os.replace(tmp_path, path)
@@ -170,7 +176,7 @@ def _persist_current_state():
     if sig != st.session_state.get("_last_saved_sig"):
         if save_portal_state(payload):
             st.session_state._last_saved_sig = sig
-            st.session_state._last_saved_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            st.session_state._last_saved_time = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
 
 
 # ==========================================
@@ -526,7 +532,7 @@ def load_all_master_from_gsheet(
             eng_df = _clean_eng_dataframe(eng_raw)
             ms_df = _clean_ms_dataframe(ms_raw)
             bad_map = _parse_bad_eng_dataframe(bad_raw)
-            return eng_df, ms_df, bad_map, "Service Account (Private)", datetime.now().strftime("%H:%M:%S")
+            return eng_df, ms_df, bad_map, "Service Account (Private)", now_mmt().strftime("%I:%M:%S %p")
         except ImportError:
             pass
 
@@ -545,7 +551,7 @@ def load_all_master_from_gsheet(
     eng_df = _clean_eng_dataframe(eng_raw)
     ms_df = _clean_ms_dataframe(ms_raw)
     bad_map = _parse_bad_eng_dataframe(bad_raw)
-    return eng_df, ms_df, bad_map, "Google Sheet Link", datetime.now().strftime("%H:%M:%S")
+    return eng_df, ms_df, bad_map, "Google Sheet Link", now_mmt().strftime("%I:%M:%S %p")
 
 
 def sync_live_assignments_with_master(assignments, unassigned, eng_df, bad_map, ms_df):
@@ -1694,7 +1700,7 @@ def extract_changed_ms_and_badges(changes, assignments):
 
 def _record_changes_to_session(changes, new_asgn, merge_with_pending_dual=False):
     """Records changes into change_history and updates latest_changed_ms / all_changed_ms / changed_eng_badges."""
-    ts = datetime.now().strftime("%H:%M:%S")
+    ts = now_mmt().strftime("%I:%M:%S %p")
     for ch in changes:
         ch["Time"] = ts
         st.session_state.change_history.insert(0, ch)
@@ -1707,8 +1713,6 @@ def _record_changes_to_session(changes, new_asgn, merge_with_pending_dual=False)
                 merged.append(m)
         touched_ms = merged
         st.session_state.pending_dual_origin_ms = []
-        st.session_state.undo_stack = []
-        st.session_state.undo_notice = None
 
     if touched_ms:
         st.session_state.latest_changed_ms = touched_ms
@@ -5298,7 +5302,7 @@ def main():
                 st.session_state.undo_notice = None
                 st.session_state.car_share_set = set(live_active_car_share)
                 st.session_state.last_applied_car_share = cur_cs_sig
-                ts = datetime.now().strftime("%H:%M:%S")
+                ts = now_mmt().strftime("%I:%M:%S %p")
                 for ch in cs_changes:
                     ch["Time"] = ts
                     st.session_state.change_history.insert(0, ch)
@@ -5421,6 +5425,8 @@ def main():
         st.session_state.all_changed_ms = []
         st.session_state.changed_eng_badges = {}
         st.session_state.pending_dual_origin_ms = []
+        st.session_state.undo_stack = []
+        st.session_state.undo_notice = None
         st.session_state.pending_replace_dual = None
         st.session_state.manual_editor_ver += 1
         _persist_current_state()
@@ -5477,7 +5483,7 @@ def main():
                 st.session_state.undo_notice = None
                 st.session_state.car_share_set = set(live_active_car_share)
                 st.session_state.last_applied_car_share = tuple(sorted(live_active_car_share))
-                ts = datetime.now().strftime("%H:%M:%S")
+                ts = now_mmt().strftime("%I:%M:%S %p")
                 for ch in cs_changes:
                     ch["Time"] = ts
                     st.session_state.change_history.insert(0, ch)
@@ -5641,7 +5647,7 @@ def main():
             and len(r["engineers"]) > (3 if r["ms"]["Role"] == "Leader" else 4)
         ]
         excel_bytes = build_excel_export(asgn, unassigned)
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = now_mmt().strftime("%Y-%m-%d")
 
         undo_stack_now = st.session_state.get("undo_stack", [])
         can_undo_now = len(undo_stack_now) > 0
