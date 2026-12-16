@@ -4,6 +4,7 @@ import re
 import copy
 import json
 import hashlib
+import time
 import tempfile
 import urllib.request
 import urllib.parse
@@ -74,8 +75,188 @@ MS_PALETTE = [
 
 
 # ==========================================
-# STATE PERSISTENCE (SURVIVES F5 / REFRESH)
+# PERMANENT STATE PERSISTENCE (NO AUTO-CLEAR)
+# Dual-Layer: Browser localStorage + Server Disk
+# Survives F5, Next Day, Cloud Sleep, Reboot & Redeploy
 # ==========================================
+STATE_BRIDGE_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<style>
+  html, body { margin: 0; padding: 0; height: 0; overflow: hidden; background: transparent; }
+</style>
+</head>
+<body>
+<script>
+(function() {
+  const STORAGE_KEY = "daily_duty_portal_permanent_state_v1";
+  let lastHandledReqId = null;
+
+  function sendMsg(type, data) {
+    window.parent.postMessage(
+      Object.assign({ isStreamlitMessage: true, type: type }, data || {}),
+      "*"
+    );
+  }
+
+  function getStorages() {
+    const list = [];
+    try {
+      if (window.parent && window.parent !== window && window.parent.localStorage) {
+        window.parent.localStorage.setItem("__ddp_probe__", "1");
+        window.parent.localStorage.removeItem("__ddp_probe__");
+        list.push(window.parent.localStorage);
+      }
+    } catch (e) {}
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem("__ddp_probe__", "1");
+        window.localStorage.removeItem("__ddp_probe__");
+        if (list.indexOf(window.localStorage) === -1) {
+          list.push(window.localStorage);
+        }
+      }
+    } catch (e) {}
+    return list;
+  }
+
+  function readBestState() {
+    const stores = getStorages();
+    let best = null;
+    let bestEpoch = -1;
+    for (let i = 0; i < stores.length; i++) {
+      try {
+        const raw = stores[i].getItem(STORAGE_KEY);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          const ep = Number(parsed.saved_epoch || 0);
+          if (best === null || ep > bestEpoch) {
+            best = parsed;
+            bestEpoch = ep;
+          }
+        }
+      } catch (e) {}
+    }
+    return best;
+  }
+
+  function writeState(payload) {
+    if (!payload || typeof payload !== "object") return false;
+    const stores = getStorages();
+    if (!stores.length) return false;
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(payload);
+    } catch (e) {
+      return false;
+    }
+
+    let anyOk = false;
+    for (let i = 0; i < stores.length; i++) {
+      try {
+        stores[i].setItem(STORAGE_KEY, serialized);
+        anyOk = true;
+      } catch (e) {
+        // QuotaExceeded fallback: keep plan & history intact, drop undo_stack only
+        try {
+          const slim = Object.assign({}, payload, { undo_stack: [] });
+          stores[i].setItem(STORAGE_KEY, JSON.stringify(slim));
+          anyOk = true;
+        } catch (e2) {}
+      }
+    }
+    return anyOk;
+  }
+
+  function clearState() {
+    const stores = getStorages();
+    for (let i = 0; i < stores.length; i++) {
+      try {
+        stores[i].removeItem(STORAGE_KEY);
+      } catch (e) {}
+    }
+  }
+
+  window.addEventListener("message", function(event) {
+    if (!event.data || event.data.type !== "streamlit:render") return;
+    const args = event.data.args || {};
+    const mode = args.mode || "idle";
+    const reqId = String(args.req_id || "");
+
+    if (reqId && reqId === lastHandledReqId) return;
+
+    if (mode === "load") {
+      lastHandledReqId = reqId;
+      const stData = readBestState();
+      sendMsg("streamlit:setComponentValue", {
+        value: {
+          event_id: "load_" + reqId,
+          action: "loaded",
+          req_id: reqId,
+          found: !!stData,
+          state: stData
+        },
+        dataType: "json"
+      });
+    } else if (mode === "save") {
+      lastHandledReqId = reqId;
+      if (args.payload) {
+        writeState(args.payload);
+      }
+    } else if (mode === "clear") {
+      lastHandledReqId = reqId;
+      clearState();
+      sendMsg("streamlit:setComponentValue", {
+        value: {
+          event_id: "clear_" + reqId,
+          action: "cleared",
+          req_id: reqId
+        },
+        dataType: "json"
+      });
+    }
+  });
+
+  sendMsg("streamlit:componentReady", { apiVersion: 1 });
+  sendMsg("streamlit:setFrameHeight", { height: 0 });
+})();
+</script>
+</body>
+</html>
+"""
+
+STATE_WIDGET_KEYS = [
+    "eng_input_mode",
+    "eng_text_area",
+    "ms_input_mode",
+    "ms_text_area",
+    "ms_multiselect",
+    "cs_input_mode",
+    "cs_text_area",
+    "preferred_zero_leader_widget",
+    "selected_gchat_ms_widget",
+    "strict_gchat_ms_widget",
+    "eng_master_source_mode",
+    "gsheet_url_input",
+    "gsheet_tab_input",
+    "gsheet_ms_tab_input",
+    "gsheet_bad_tab_input",
+]
+
+
+@st.cache_resource
+def _get_state_bridge_component():
+    """Fixed component path & name so browser localStorage origin stays permanent across redeploys."""
+    comp_dir = os.path.join(tempfile.gettempdir(), "st_duty_portal_state_bridge_v1")
+    os.makedirs(comp_dir, exist_ok=True)
+    index_path = os.path.join(comp_dir, "index.html")
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write(STATE_BRIDGE_HTML)
+    return components.declare_component("duty_portal_state_bridge", path=comp_dir)
+
+
 def _get_state_file_path() -> str:
     """Returns a writable path for auto-saving daily portal state across browser refreshes."""
     local_candidate = os.path.join(os.getcwd(), ".daily_duty_autosave.json")
@@ -88,13 +269,47 @@ def _get_state_file_path() -> str:
     return os.path.join(tempfile.gettempdir(), "daily_duty_portal_autosave.json")
 
 
+def _has_meaningful_state(data) -> bool:
+    """Returns True if saved payload contains any real plan, inputs, or change log (guards against empty overwrites)."""
+    if not isinstance(data, dict):
+        return False
+    asgn = data.get("assignments")
+    if isinstance(asgn, dict) and len(asgn) > 0:
+        return True
+    for txt_k in ("eng_text_area", "ms_text_area", "cs_text_area"):
+        if str(data.get(txt_k) or "").strip():
+            return True
+    for lst_k in (
+        "saved_eng_upload_names",
+        "saved_ms_upload_names",
+        "saved_cs_upload_names",
+        "change_history",
+        "unassigned",
+    ):
+        val = data.get(lst_k)
+        if isinstance(val, list) and len(val) > 0:
+            return True
+    return False
+
+
+def _compute_payload_sig(payload: dict) -> str:
+    """Computes stable MD5 signature ignoring saved_at / saved_epoch metadata."""
+    clean = {k: v for k, v in payload.items() if k not in ("saved_at", "saved_epoch")}
+    return hashlib.md5(
+        json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
 def save_portal_state(payload: dict) -> bool:
-    """Atomically saves current inputs & assignment results to disk."""
+    """Atomically saves current inputs & assignment results to disk (never clears automatically)."""
     path = _get_state_file_path()
     tmp_path = path + ".tmp"
     try:
         data_to_save = copy.deepcopy(payload)
-        data_to_save["saved_at"] = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+        if not data_to_save.get("saved_at"):
+            data_to_save["saved_at"] = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+        if not data_to_save.get("saved_epoch"):
+            data_to_save["saved_epoch"] = int(time.time() * 1000)
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data_to_save, f, ensure_ascii=False)
         os.replace(tmp_path, path)
@@ -119,7 +334,7 @@ def load_portal_state():
 
 
 def clear_portal_state():
-    """Deletes saved state file from disk."""
+    """Deletes saved state file from disk (Manual Reset ONLY)."""
     path = _get_state_file_path()
     try:
         if os.path.exists(path):
@@ -128,9 +343,9 @@ def clear_portal_state():
         pass
 
 
-def _persist_current_state():
-    """Serializes current Streamlit session_state inputs & assignments and auto-saves if changed."""
-    payload = {
+def _build_current_state_payload() -> dict:
+    """Serializes current Streamlit session_state inputs & assignments."""
+    return {
         "eng_input_mode": st.session_state.get("eng_input_mode"),
         "eng_text_area": st.session_state.get("eng_text_area", ""),
         "ms_input_mode": st.session_state.get("ms_input_mode"),
@@ -168,15 +383,72 @@ def _persist_current_state():
         "all_changed_ms": st.session_state.get("all_changed_ms", []),
         "changed_eng_badges": st.session_state.get("changed_eng_badges", {}),
         "pending_dual_origin_ms": st.session_state.get("pending_dual_origin_ms", []),
-        "undo_stack": st.session_state.get("undo_stack", [])[-15:],
+        "undo_stack": st.session_state.get("undo_stack", [])[-10:],
     }
-    sig = hashlib.md5(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+
+
+def _apply_saved_state_to_session(saved: dict):
+    """Hydrates st.session_state from a saved state dict (MUST run before widgets are instantiated)."""
+    if not isinstance(saved, dict):
+        return
+    st.session_state.assignments = saved.get("assignments")
+    st.session_state.unassigned = saved.get("unassigned", [])
+    st.session_state.zero_leader = saved.get("zero_leader")
+    st.session_state.warnings = saved.get("warnings", [])
+    st.session_state.change_history = saved.get("change_history", [])
+    st.session_state.car_share_set = set(saved.get("car_share_list", []))
+    lac = saved.get("last_applied_car_share")
+    st.session_state.last_applied_car_share = tuple(lac) if isinstance(lac, list) else None
+    st.session_state.cs_swap_notice = saved.get("cs_swap_notice")
+    st.session_state.latest_changed_ms = saved.get("latest_changed_ms", [])
+    st.session_state.all_changed_ms = saved.get("all_changed_ms", [])
+    st.session_state.changed_eng_badges = saved.get("changed_eng_badges", {})
+    st.session_state.pending_dual_origin_ms = saved.get("pending_dual_origin_ms", [])
+    st.session_state.undo_stack = saved.get("undo_stack", [])
+    st.session_state._last_saved_time = saved.get("saved_at")
+    st.session_state._last_saved_epoch = int(saved.get("saved_epoch") or 0)
+
+    st.session_state.saved_eng_upload_names = saved.get("saved_eng_upload_names", [])
+    st.session_state.saved_ms_upload_names = saved.get("saved_ms_upload_names", [])
+    st.session_state.saved_cs_upload_names = saved.get("saved_cs_upload_names", [])
+    st.session_state.saved_eng_upload_fname = saved.get("saved_eng_upload_fname", "")
+    st.session_state.saved_ms_upload_fname = saved.get("saved_ms_upload_fname", "")
+    st.session_state.saved_cs_upload_fname = saved.get("saved_cs_upload_fname", "")
+
+    for w_key in STATE_WIDGET_KEYS:
+        if w_key in saved and saved[w_key] is not None:
+            st.session_state[w_key] = saved[w_key]
+
+    st.session_state._last_saved_sig = _compute_payload_sig(saved)
+    st.session_state._browser_sync_payload = copy.deepcopy(saved)
+
+
+def _persist_current_state():
+    """
+    Auto-saves current session state to BOTH server disk and browser localStorage payload.
+    STRICT GUARD: Never overwrites saved data with an empty state (only Manual Clear can erase).
+    """
+    if not st.session_state.get("_browser_checked", False):
+        return
+    if st.session_state.get("_pending_clear_id"):
+        return
+
+    payload = _build_current_state_payload()
+    if not _has_meaningful_state(payload):
+        return
+
+    sig = _compute_payload_sig(payload)
     if sig != st.session_state.get("_last_saved_sig"):
-        if save_portal_state(payload):
-            st.session_state._last_saved_sig = sig
-            st.session_state._last_saved_time = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+        now_str = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+        now_ep = int(time.time() * 1000)
+        payload["saved_at"] = now_str
+        payload["saved_epoch"] = now_ep
+        save_portal_state(payload)
+        st.session_state._last_saved_sig = sig
+        st.session_state._last_saved_time = now_str
+        st.session_state._last_saved_epoch = now_ep
+        st.session_state._browser_sync_payload = copy.deepcopy(payload)
+        st.session_state._browser_sync_seq = st.session_state.get("_browser_sync_seq", 0) + 1
 
 
 # ==========================================
@@ -4757,8 +5029,17 @@ def main():
         ("undo_stack", []),
         ("undo_notice", None),
         ("_hydrated_from_disk", False),
+        ("_browser_checked", False),
+        ("_load_req_id", f"init_{int(time.time() * 1000)}"),
+        ("_pending_clear_id", None),
+        ("_confirm_manual_clear", False),
         ("_last_saved_sig", ""),
         ("_last_saved_time", None),
+        ("_last_saved_epoch", 0),
+        ("_browser_sync_payload", None),
+        ("_browser_sync_seq", 0),
+        ("_last_imported_backup_sig", ""),
+        ("_restored_from_browser_banner", False),
         ("saved_eng_upload_names", []),
         ("saved_ms_upload_names", []),
         ("saved_cs_upload_names", []),
@@ -4769,53 +5050,90 @@ def main():
         if key not in st.session_state:
             st.session_state[key] = default
 
-    # Auto-restore saved state on browser refresh (F5) BEFORE rendering widgets!
+    # Step 0A: Load server disk cache once (if container is awake)
     if not st.session_state._hydrated_from_disk:
-        saved = load_portal_state()
-        if saved:
-            st.session_state.assignments = saved.get("assignments")
-            st.session_state.unassigned = saved.get("unassigned", [])
-            st.session_state.zero_leader = saved.get("zero_leader")
-            st.session_state.warnings = saved.get("warnings", [])
-            st.session_state.change_history = saved.get("change_history", [])
-            st.session_state.car_share_set = set(saved.get("car_share_list", []))
-            lac = saved.get("last_applied_car_share")
-            st.session_state.last_applied_car_share = tuple(lac) if isinstance(lac, list) else None
-            st.session_state.cs_swap_notice = saved.get("cs_swap_notice")
-            st.session_state.latest_changed_ms = saved.get("latest_changed_ms", [])
-            st.session_state.all_changed_ms = saved.get("all_changed_ms", [])
-            st.session_state.changed_eng_badges = saved.get("changed_eng_badges", {})
-            st.session_state.pending_dual_origin_ms = saved.get("pending_dual_origin_ms", [])
-            st.session_state.undo_stack = saved.get("undo_stack", [])
-            st.session_state._last_saved_time = saved.get("saved_at")
-
-            st.session_state.saved_eng_upload_names = saved.get("saved_eng_upload_names", [])
-            st.session_state.saved_ms_upload_names = saved.get("saved_ms_upload_names", [])
-            st.session_state.saved_cs_upload_names = saved.get("saved_cs_upload_names", [])
-            st.session_state.saved_eng_upload_fname = saved.get("saved_eng_upload_fname", "")
-            st.session_state.saved_ms_upload_fname = saved.get("saved_ms_upload_fname", "")
-            st.session_state.saved_cs_upload_fname = saved.get("saved_cs_upload_fname", "")
-
-            for w_key in [
-                "eng_input_mode",
-                "eng_text_area",
-                "ms_input_mode",
-                "ms_text_area",
-                "ms_multiselect",
-                "cs_input_mode",
-                "cs_text_area",
-                "preferred_zero_leader_widget",
-                "selected_gchat_ms_widget",
-                "strict_gchat_ms_widget",
-                "eng_master_source_mode",
-                "gsheet_url_input",
-                "gsheet_tab_input",
-                "gsheet_ms_tab_input",
-                "gsheet_bad_tab_input",
-            ]:
-                if w_key in saved and saved[w_key] is not None:
-                    st.session_state[w_key] = saved[w_key]
+        disk_saved = load_portal_state()
+        if _has_meaningful_state(disk_saved):
+            _apply_saved_state_to_session(disk_saved)
         st.session_state._hydrated_from_disk = True
+
+    # Step 0B: Permanent Browser localStorage Sync Bridge (FIXED position BEFORE any widgets!)
+    # Survives overnight Streamlit Cloud sleep, container reboots, GitHub redeploys & browser restarts.
+    state_bridge = _get_state_bridge_component()
+
+    if st.session_state._pending_clear_id:
+        bridge_resp = state_bridge(
+            mode="clear",
+            req_id=st.session_state._pending_clear_id,
+            payload=None,
+            key="duty_state_bridge",
+            default=None,
+        )
+        if (
+            isinstance(bridge_resp, dict)
+            and bridge_resp.get("action") == "cleared"
+            and bridge_resp.get("req_id") == st.session_state._pending_clear_id
+        ):
+            st.session_state._pending_clear_id = None
+    elif not st.session_state._browser_checked:
+        bridge_resp = state_bridge(
+            mode="load",
+            req_id=st.session_state._load_req_id,
+            payload=None,
+            key="duty_state_bridge",
+            default=None,
+        )
+        if (
+            isinstance(bridge_resp, dict)
+            and bridge_resp.get("action") == "loaded"
+            and bridge_resp.get("req_id") == st.session_state._load_req_id
+        ):
+            st.session_state._browser_checked = True
+            browser_saved = bridge_resp.get("state") if bridge_resp.get("found") else None
+            if _has_meaningful_state(browser_saved):
+                cur_ep = int(st.session_state.get("_last_saved_epoch") or 0)
+                br_ep = int(browser_saved.get("saved_epoch") or 0)
+                cur_has = _has_meaningful_state(_build_current_state_payload())
+                if (not cur_has) or (br_ep > cur_ep):
+                    _apply_saved_state_to_session(browser_saved)
+                    save_portal_state(browser_saved)
+                    st.session_state._restored_from_browser_banner = True
+                elif cur_has and cur_ep > br_ep:
+                    st.session_state._browser_sync_seq = int(time.time() * 1000)
+                    st.rerun()
+            elif _has_meaningful_state(_build_current_state_payload()):
+                st.session_state._browser_sync_seq = int(time.time() * 1000)
+                st.rerun()
+        else:
+            # Wait briefly (~100ms) for browser localStorage check ONLY if server disk had no data yet
+            if not _has_meaningful_state(_build_current_state_payload()):
+                st.info("⏳ သိမ်းထားသော Plan Data (Browser Storage) ကို စစ်ဆေးပြန်ယူနေပါသည်...")
+                if st.button("⏭️ Skip / အသစ်စမည်", key="btn_skip_browser_restore"):
+                    st.session_state._browser_checked = True
+                    st.rerun()
+                st.stop()
+    else:
+        # Already hydrated -> Check if widget inputs changed on this rerun, persist & push to browser localStorage!
+        _persist_current_state()
+        sync_payload = st.session_state.get("_browser_sync_payload")
+        if _has_meaningful_state(sync_payload):
+            sync_sig = st.session_state.get("_last_saved_sig", "")
+            sync_seq = st.session_state.get("_browser_sync_seq", 0)
+            state_bridge(
+                mode="save",
+                req_id=f"save_{sync_seq}_{sync_sig[:10]}",
+                payload=sync_payload,
+                key="duty_state_bridge",
+                default=None,
+            )
+        else:
+            state_bridge(
+                mode="idle",
+                req_id="idle",
+                payload=None,
+                key="duty_state_bridge",
+                default=None,
+            )
 
     # ------------------------------------------
     # SIDEBAR: MASTER DATA & SETTINGS
@@ -4986,20 +5304,82 @@ def main():
         )
 
         st.divider()
-        st.subheader("💾 Auto-Save (Refresh ကာကွယ်မှု)")
+        st.subheader("💾 Permanent Save (Auto-Clear ပိတ်ထားသည်)")
         if st.session_state._last_saved_time:
+            restore_note = " (Browser မှ ပြန်ယူပြီး)" if st.session_state.get("_restored_from_browser_banner") else ""
             st.caption(
-                f"✅ Saved at: **{st.session_state._last_saved_time}**\n\n"
-                "Refresh (F5) နှိပ်သော်လည်း ထည့်ထားသော Data နှင့် Assign ရလဒ်များ မပျောက်ပါ။"
+                f"✅ Saved at: **{st.session_state._last_saved_time}**{restore_note}\n\n"
+                "🔒 **Manual Reset မလုပ်မချင်း Auto မပျက်ပါ** — နောက်ရက်ရောက်လည်း (Cloud Sleep / Refresh / Browser ပိတ်ပြန်ဖွင့်) မနေ့က Plan အတိုင်း ဆက်ရှိနေပါမည်။"
             )
         else:
-            st.caption("Data ထည့်လိုက်တာနဲ့ အလိုအလျောက် Auto-Save မှတ်ပေးထားပါမည်။")
+            st.caption(
+                "Data ထည့်လိုက်တာနဲ့ Browser + Server ၂ နေရာလုံးတွင် အမြဲတမ်း Auto-Save သိမ်းပေးထားပါမည် (Manual Clear မလုပ်မချင်း မပျက်ပါ)။"
+            )
 
-        if st.button("🗑️ Reset / Clear All Data (ရက်သစ်စရန်)", use_container_width=True):
-            clear_portal_state()
-            for k in list(st.session_state.keys()):
-                del st.session_state[k]
-            st.rerun()
+        if not st.session_state.get("_confirm_manual_clear", False):
+            if st.button("🗑️ Manual Reset / Clear All Data", use_container_width=True, key="btn_ask_manual_clear"):
+                st.session_state._confirm_manual_clear = True
+                st.rerun()
+        else:
+            st.warning("⚠️ လက်ရှိ Plan နှင့် Assign အားလုံးကို အပြီးဖျက်မှာ သေချာပါသလား?")
+            mc1, mc2 = st.columns(2)
+            with mc1:
+                if st.button("✅ ဖျက်မည်", type="primary", use_container_width=True, key="btn_confirm_manual_clear"):
+                    clear_portal_state()
+                    clear_req_id = f"clear_{int(time.time() * 1000)}"
+                    for k in list(st.session_state.keys()):
+                        del st.session_state[k]
+                    st.session_state._hydrated_from_disk = True
+                    st.session_state._browser_checked = True
+                    st.session_state._pending_clear_id = clear_req_id
+                    st.rerun()
+            with mc2:
+                if st.button("❌ Cancel", use_container_width=True, key="btn_cancel_manual_clear"):
+                    st.session_state._confirm_manual_clear = False
+                    st.rerun()
+
+        with st.expander("📦 Backup ဖိုင် သိမ်း/ပြန်ထည့် (PC ပြောင်းသုံးရန်)"):
+            cur_backup_payload = _build_current_state_payload()
+            if _has_meaningful_state(cur_backup_payload):
+                cur_backup_payload["saved_at"] = st.session_state._last_saved_time or now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+                cur_backup_payload["saved_epoch"] = st.session_state._last_saved_epoch or int(time.time() * 1000)
+                backup_bytes = json.dumps(cur_backup_payload, ensure_ascii=False, indent=2).encode("utf-8")
+                st.download_button(
+                    "⬇️ လက်ရှိ Plan ကို Backup ဖိုင်သိမ်း (.json)",
+                    data=backup_bytes,
+                    file_name=f"Daily_Duty_Plan_Backup_{now_mmt().strftime('%Y-%m-%d')}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                    key="btn_dl_plan_backup",
+                )
+            uploaded_backup = st.file_uploader(
+                "Backup ဖိုင် (.json) ပြန်ထည့်ရန်",
+                type=["json"],
+                key="upload_plan_backup_json",
+            )
+            if uploaded_backup is not None:
+                raw_bk = uploaded_backup.getvalue()
+                bk_sig = hashlib.md5(raw_bk).hexdigest()
+                if bk_sig != st.session_state.get("_last_imported_backup_sig"):
+                    try:
+                        bk_data = json.loads(raw_bk.decode("utf-8"))
+                        if isinstance(bk_data, dict) and _has_meaningful_state(bk_data):
+                            bk_data["saved_epoch"] = int(time.time() * 1000)
+                            bk_data["saved_at"] = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+                            save_portal_state(bk_data)
+                            st.session_state._last_imported_backup_sig = bk_sig
+                            # Re-hydrate cleanly on rerun before widgets are instantiated
+                            for k in list(st.session_state.keys()):
+                                if k not in ("_last_imported_backup_sig",):
+                                    del st.session_state[k]
+                            st.session_state._hydrated_from_disk = False
+                            st.session_state._browser_checked = True
+                            st.session_state._browser_sync_seq = int(time.time() * 1000)
+                            st.rerun()
+                        else:
+                            st.error("Backup ဖိုင်ထဲတွင် Plan Data မတွေ့ပါ။")
+                    except Exception as bk_exc:
+                        st.error(f"Backup ဖိုင် ဖတ်မရပါ: {bk_exc}")
 
         with st.expander("📖 Master Data ကြည့်ရန်"):
             st.write(f"**Eng Data ({len(eng_df)} ယောက်)**")
