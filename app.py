@@ -3,6 +3,8 @@ import os
 import re
 import copy
 import json
+import zlib
+import base64
 import hashlib
 import time
 import tempfile
@@ -32,6 +34,10 @@ DEFAULT_GSHEET_URL = "https://docs.google.com/spreadsheets/d/1ocoL19tx6VoKWIoxhb
 DEFAULT_GSHEET_ENG_TAB = "Eng Data"
 DEFAULT_GSHEET_MS_TAB = "MS Data"
 DEFAULT_GSHEET_BAD_TAB = "Bad Eng"
+DEFAULT_GSHEET_STATE_TAB = "Portal State"
+# Optional: Google Apps Script Web App URL (or set portal_sync_url / gcp_service_account in Streamlit Secrets)
+DEFAULT_SYNC_WEBHOOK_URL = ""
+CLOUD_CHUNK_SIZE = 40000
 
 MAX_UNDO_STEPS = 25
 MMT_TZ = timezone(timedelta(hours=6, minutes=30))
@@ -243,6 +249,7 @@ STATE_WIDGET_KEYS = [
     "gsheet_tab_input",
     "gsheet_ms_tab_input",
     "gsheet_bad_tab_input",
+    "gsheet_state_tab_input",
 ]
 
 
@@ -361,6 +368,7 @@ def _build_current_state_payload() -> dict:
         "gsheet_tab_input": st.session_state.get("gsheet_tab_input", DEFAULT_GSHEET_ENG_TAB),
         "gsheet_ms_tab_input": st.session_state.get("gsheet_ms_tab_input", DEFAULT_GSHEET_MS_TAB),
         "gsheet_bad_tab_input": st.session_state.get("gsheet_bad_tab_input", DEFAULT_GSHEET_BAD_TAB),
+        "gsheet_state_tab_input": st.session_state.get("gsheet_state_tab_input", DEFAULT_GSHEET_STATE_TAB),
         "saved_eng_upload_names": st.session_state.get("saved_eng_upload_names", []),
         "saved_ms_upload_names": st.session_state.get("saved_ms_upload_names", []),
         "saved_cs_upload_names": st.session_state.get("saved_cs_upload_names", []),
@@ -423,9 +431,385 @@ def _apply_saved_state_to_session(saved: dict):
     st.session_state._browser_sync_payload = copy.deepcopy(saved)
 
 
-def _persist_current_state():
+def _get_sync_webhook_url() -> str:
+    """Returns configured Google Apps Script Web App URL (from Streamlit Secrets, UI input, or default constant)."""
+    try:
+        for secret_key in ("portal_sync_url", "gsheet_sync_url", "apps_script_url"):
+            if secret_key in st.secrets:
+                val = str(st.secrets[secret_key]).strip()
+                if val.startswith("http"):
+                    return val
+    except Exception:
+        pass
+    ui_val = str(st.session_state.get("sync_webhook_url_input") or "").strip()
+    if ui_val.startswith("http"):
+        return ui_val
+    return str(DEFAULT_SYNC_WEBHOOK_URL or "").strip()
+
+
+@st.cache_resource
+def _get_cached_gspread_client(sa_json_str: str):
+    """Caches authorized gspread Client (Read+Write) so multi-user sync is fast and quota-friendly."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    sa_info = json.loads(sa_json_str)
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
+    return gspread.authorize(creds)
+
+
+def _get_gspread_client_if_ready():
+    """Returns authorized gspread client if Service Account credentials + gspread are available."""
+    sa_info = _get_service_account_info()
+    if not sa_info:
+        return None
+    try:
+        sa_json = json.dumps(sa_info, sort_keys=True)
+        return _get_cached_gspread_client(sa_json)
+    except Exception:
+        return None
+
+
+def get_cloud_sync_transport(gsheet_url: str = None) -> tuple:
     """
-    Auto-saves current session state to BOTH server disk and browser localStorage payload.
+    Determines active cloud sync write/read transport.
+    Returns (mode_key, label):
+      - ("gspread", "Google Sheet (Service Account)")
+      - ("webhook", "Google Sheet (Apps Script Web App)")
+      - ("public_ro", "Google Sheet (Read-Only Link)")
+      - ("local", "Local Only")
+    """
+    if _get_gspread_client_if_ready() is not None:
+        return "gspread", "Google Sheet (Service Account)"
+    if _get_sync_webhook_url():
+        return "webhook", "Google Sheet (Apps Script)"
+    url = gsheet_url or st.session_state.get("gsheet_url_input", DEFAULT_GSHEET_URL)
+    sid, _ = parse_gsheet_url(url)
+    if sid:
+        return "public_ro", "Local + Public Sheet Read-Only"
+    return "local", "Local Only"
+
+
+def _encode_state_for_cloud(payload: dict):
+    """Compresses portal state payload with zlib+base64 and splits into safe <=40k char chunks for Google Sheets."""
+    slim = copy.deepcopy(payload)
+    # Keep 5 most recent Undo steps in Cloud to keep payload ultra-compact (~3-6 KB!)
+    if isinstance(slim.get("undo_stack"), list) and len(slim["undo_stack"]) > 5:
+        slim["undo_stack"] = slim["undo_stack"][-5:]
+    raw_json = json.dumps(slim, ensure_ascii=False)
+    comp_b64 = base64.b64encode(zlib.compress(raw_json.encode("utf-8"), level=6)).decode("ascii")
+    chunks = [
+        comp_b64[i : i + CLOUD_CHUNK_SIZE]
+        for i in range(0, len(comp_b64), CLOUD_CHUNK_SIZE)
+    ] or [""]
+    asgn_dict = slim.get("assignments") or {}
+    meta = {
+        "saved_epoch": int(slim.get("saved_epoch") or int(time.time() * 1000)),
+        "saved_at": str(slim.get("saved_at") or now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")),
+        "sig": _compute_payload_sig(payload),
+        "cleared": False,
+        "encoding": "zlib_b64",
+        "chunks": len(chunks),
+        "assigned_count": sum(len(r.get("engineers", [])) for r in asgn_dict.values()) if isinstance(asgn_dict, dict) else 0,
+        "active_ms": sum(1 for r in asgn_dict.values() if r.get("engineers")) if isinstance(asgn_dict, dict) else 0,
+    }
+    return meta, chunks
+
+
+def _decode_state_from_cloud(meta: dict, chunks: list):
+    """Reconstructs portal state dict from cloud meta + chunks."""
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("cleared"):
+        return {
+            "cleared": True,
+            "saved_epoch": int(meta.get("saved_epoch") or 0),
+            "saved_at": str(meta.get("saved_at") or ""),
+        }
+    joined = "".join(str(c or "") for c in (chunks or []))
+    if not joined:
+        return None
+    try:
+        if meta.get("encoding") == "zlib_b64":
+            raw_bytes = zlib.decompress(base64.b64decode(joined.encode("ascii")))
+            data = json.loads(raw_bytes.decode("utf-8"))
+        else:
+            data = json.loads(joined)
+        if isinstance(data, dict):
+            data["saved_epoch"] = int(meta.get("saved_epoch") or data.get("saved_epoch") or 0)
+            data["saved_at"] = str(meta.get("saved_at") or data.get("saved_at") or "")
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def _get_or_create_state_ws(sh, state_tab: str, create_if_missing: bool = False):
+    try:
+        return sh.worksheet(state_tab)
+    except Exception:
+        target_low = state_tab.strip().lower()
+        for candidate in sh.worksheets():
+            if candidate.title.strip().lower() == target_low:
+                return candidate
+    if create_if_missing:
+        ws = sh.add_worksheet(title=state_tab, rows=20, cols=4)
+        ws.update(values=[["Key", "Value", "Updated At", "Info"]], range_name="A1:D1")
+        return ws
+    return None
+
+
+@st.cache_data(ttl=8, show_spinner=False)
+def fetch_cloud_state_meta(gsheet_url: str, state_tab: str, webhook_url: str = ""):
+    """Lightweight poll: reads ONLY the tiny meta row from Google Sheet 'Portal State'."""
+    sheet_id, _ = parse_gsheet_url(gsheet_url)
+
+    # 1. Service Account (gspread)
+    gc = _get_gspread_client_if_ready()
+    if gc is not None and sheet_id:
+        try:
+            sh = gc.open_by_key(sheet_id)
+            ws = _get_or_create_state_ws(sh, state_tab, create_if_missing=False)
+            if ws is None:
+                return None
+            val = ws.acell("B2").value
+            if val:
+                return json.loads(val)
+            return None
+        except Exception:
+            return None
+
+    # 2. Google Apps Script Web App URL
+    if webhook_url:
+        try:
+            sep = "&" if "?" in webhook_url else "?"
+            url = f"{webhook_url}{sep}action=meta&tab={urllib.parse.quote(state_tab)}"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; DailyDutyPortal/1.0)"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("ok") and isinstance(body.get("meta"), dict):
+                return body["meta"]
+            return None
+        except Exception:
+            return None
+
+    # 3. Public CSV read-only fallback
+    if sheet_id:
+        try:
+            df = _fetch_gsheet_public_csv_df(sheet_id, state_tab, gid=None)
+            if df is not None and not df.empty and df.shape[1] >= 2:
+                first_key = str(df.iloc[0, 0]).strip().lower()
+                if first_key == "meta" and pd.notna(df.iloc[0, 1]):
+                    return json.loads(str(df.iloc[0, 1]))
+        except Exception:
+            return None
+    return None
+
+
+@st.cache_data(ttl=8, show_spinner=False)
+def load_cloud_state_full(gsheet_url: str, state_tab: str, webhook_url: str = ""):
+    """Loads full shared portal state from Google Sheet 'Portal State' tab."""
+    sheet_id, _ = parse_gsheet_url(gsheet_url)
+
+    # 1. Service Account (gspread)
+    gc = _get_gspread_client_if_ready()
+    if gc is not None and sheet_id:
+        try:
+            sh = gc.open_by_key(sheet_id)
+            ws = _get_or_create_state_ws(sh, state_tab, create_if_missing=False)
+            if ws is None:
+                return None
+            rows = ws.get_all_values()
+            if len(rows) < 2 or len(rows[1]) < 2 or not rows[1][1]:
+                return None
+            meta = json.loads(rows[1][1])
+            n_chunks = int(meta.get("chunks") or 0)
+            chunks = [rows[2 + i][1] if (2 + i) < len(rows) and len(rows[2 + i]) >= 2 else "" for i in range(n_chunks)]
+            return _decode_state_from_cloud(meta, chunks)
+        except Exception:
+            return None
+
+    # 2. Google Apps Script Web App URL
+    if webhook_url:
+        try:
+            sep = "&" if "?" in webhook_url else "?"
+            url = f"{webhook_url}{sep}action=load&tab={urllib.parse.quote(state_tab)}"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; DailyDutyPortal/1.0)"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            if isinstance(body, dict) and body.get("ok") and isinstance(body.get("meta"), dict):
+                return _decode_state_from_cloud(body["meta"], body.get("chunks", []))
+            return None
+        except Exception:
+            return None
+
+    # 3. Public CSV read-only fallback
+    if sheet_id:
+        try:
+            df = _fetch_gsheet_public_csv_df(sheet_id, state_tab, gid=None)
+            if df is not None and not df.empty and df.shape[1] >= 2:
+                if str(df.iloc[0, 0]).strip().lower() == "meta" and pd.notna(df.iloc[0, 1]):
+                    meta = json.loads(str(df.iloc[0, 1]))
+                    n_chunks = int(meta.get("chunks") or 0)
+                    chunks = [
+                        str(df.iloc[1 + i, 1]) if (1 + i) < len(df) and pd.notna(df.iloc[1 + i, 1]) else ""
+                        for i in range(n_chunks)
+                    ]
+                    return _decode_state_from_cloud(meta, chunks)
+        except Exception:
+            return None
+    return None
+
+
+def save_cloud_state(payload: dict, gsheet_url: str, state_tab: str, webhook_url: str = "") -> tuple:
+    """
+    Writes shared portal state to Google Sheet 'Portal State' tab.
+    Returns (success_bool, message_str).
+    """
+    meta, chunks = _encode_state_for_cloud(payload)
+    sheet_id, _ = parse_gsheet_url(gsheet_url)
+
+    # 1. Service Account (gspread)
+    gc = _get_gspread_client_if_ready()
+    if gc is not None and sheet_id:
+        try:
+            sh = gc.open_by_key(sheet_id)
+            ws = _get_or_create_state_ws(sh, state_tab, create_if_missing=True)
+            rows_out = [
+                ["Key", "Value", "Updated At", "Info"],
+                [
+                    "meta",
+                    json.dumps(meta, ensure_ascii=False),
+                    meta["saved_at"],
+                    "Auto-synced by Daily Duty Portal (Do not edit manually)",
+                ],
+            ]
+            for idx, ch in enumerate(chunks):
+                rows_out.append([f"chunk_{idx}", ch, "", ""])
+            # Pad 3 trailing blank rows to overwrite any older leftover chunks
+            for _ in range(3):
+                rows_out.append(["", "", "", ""])
+            end_row = len(rows_out)
+            if ws.row_count < end_row:
+                ws.resize(rows=end_row + 5, cols=4)
+            ws.update(values=rows_out, range_name=f"A1:D{end_row}")
+            fetch_cloud_state_meta.clear()
+            load_cloud_state_full.clear()
+            return True, "Google Sheet (Service Account)"
+        except Exception as exc:
+            err_msg = str(exc)
+            if "403" in err_msg or "PERMISSION_DENIED" in err_msg or "permission" in err_msg.lower():
+                return False, "Google Sheet တွင် Service Account ကို Editor ခွင့်ပြုချက် ပေးရန် လိုအပ်ပါသည်။"
+            return False, f"Google Sheet Sync Error: {err_msg}"
+
+    # 2. Google Apps Script Web App URL
+    if webhook_url:
+        try:
+            post_body = json.dumps(
+                {"action": "save", "tab": state_tab, "meta": meta, "chunks": chunks},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                webhook_url,
+                data=post_body,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "User-Agent": "Mozilla/5.0 (compatible; DailyDutyPortal/1.0)",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                resp_txt = resp.read().decode("utf-8", errors="ignore")
+            try:
+                parsed = json.loads(resp_txt)
+                if isinstance(parsed, dict) and parsed.get("ok") is False:
+                    return False, f"Apps Script Error: {parsed.get('error', 'Unknown')}"
+            except Exception:
+                pass
+            fetch_cloud_state_meta.clear()
+            load_cloud_state_full.clear()
+            return True, "Google Sheet (Apps Script)"
+        except Exception as exc:
+            return False, f"Apps Script Sync Error: {exc}"
+
+    return False, "not_configured"
+
+
+def clear_cloud_state(gsheet_url: str, state_tab: str, webhook_url: str = "") -> tuple:
+    """
+    Writes a Manual-Clear tombstone to Google Sheet 'Portal State' so ALL laptops clear cleanly
+    and never resurrect yesterday's cleared data from browser localStorage.
+    """
+    now_str = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
+    now_ep = int(time.time() * 1000)
+    meta = {
+        "saved_epoch": now_ep,
+        "saved_at": now_str,
+        "sig": "",
+        "cleared": True,
+        "encoding": "zlib_b64",
+        "chunks": 0,
+    }
+    sheet_id, _ = parse_gsheet_url(gsheet_url)
+
+    gc = _get_gspread_client_if_ready()
+    if gc is not None and sheet_id:
+        try:
+            sh = gc.open_by_key(sheet_id)
+            ws = _get_or_create_state_ws(sh, state_tab, create_if_missing=True)
+            rows_out = [
+                ["Key", "Value", "Updated At", "Info"],
+                ["meta", json.dumps(meta, ensure_ascii=False), now_str, "Manually cleared by user"],
+            ] + [["", "", "", ""] for _ in range(8)]
+            ws.update(values=rows_out, range_name=f"A1:D{len(rows_out)}")
+            fetch_cloud_state_meta.clear()
+            load_cloud_state_full.clear()
+            return True, "cleared"
+        except Exception as exc:
+            return False, str(exc)
+
+    if webhook_url:
+        try:
+            post_body = json.dumps(
+                {"action": "clear", "tab": state_tab, "meta": meta},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                webhook_url,
+                data=post_body,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "User-Agent": "Mozilla/5.0 (compatible; DailyDutyPortal/1.0)",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                resp.read()
+            fetch_cloud_state_meta.clear()
+            load_cloud_state_full.clear()
+            return True, "cleared"
+        except Exception as exc:
+            return False, str(exc)
+
+    return False, "not_configured"
+
+
+def _persist_current_state(force_cloud: bool = False):
+    """
+    Auto-saves current session state to:
+      1) Shared Google Sheet ('Portal State' tab) -> Syncs to ALL laptops & never clears overnight!
+      2) Server disk (.daily_duty_autosave.json)
+      3) Browser localStorage payload
     STRICT GUARD: Never overwrites saved data with an empty state (only Manual Clear can erase).
     """
     if not st.session_state.get("_browser_checked", False):
@@ -438,7 +822,8 @@ def _persist_current_state():
         return
 
     sig = _compute_payload_sig(payload)
-    if sig != st.session_state.get("_last_saved_sig"):
+    changed = sig != st.session_state.get("_last_saved_sig")
+    if changed or force_cloud:
         now_str = now_mmt().strftime("%Y-%m-%d %I:%M:%S %p")
         now_ep = int(time.time() * 1000)
         payload["saved_at"] = now_str
@@ -449,6 +834,18 @@ def _persist_current_state():
         st.session_state._last_saved_epoch = now_ep
         st.session_state._browser_sync_payload = copy.deepcopy(payload)
         st.session_state._browser_sync_seq = st.session_state.get("_browser_sync_seq", 0) + 1
+
+        gs_url = st.session_state.get("gsheet_url_input", DEFAULT_GSHEET_URL)
+        st_tab = st.session_state.get("gsheet_state_tab_input", DEFAULT_GSHEET_STATE_TAB)
+        wh_url = _get_sync_webhook_url()
+        ok_cloud, msg_cloud = save_cloud_state(payload, gs_url, st_tab, webhook_url=wh_url)
+        if ok_cloud:
+            st.session_state._cloud_sync_ok = True
+            st.session_state._cloud_sync_error = None
+            st.session_state._cloud_last_sync_at = now_str
+        elif msg_cloud != "not_configured":
+            st.session_state._cloud_sync_ok = False
+            st.session_state._cloud_sync_error = msg_cloud
 
 
 # ==========================================
@@ -783,18 +1180,9 @@ def load_all_master_from_gsheet(
     if not sheet_id:
         raise ValueError("Google Sheet URL မမှန်ကန်ပါ။")
 
-    sa_info = _get_service_account_info()
-    if sa_info:
+    gc = _get_gspread_client_if_ready()
+    if gc is not None:
         try:
-            import gspread
-            from google.oauth2.service_account import Credentials
-
-            scopes = [
-                "https://www.googleapis.com/auth/spreadsheets.readonly",
-                "https://www.googleapis.com/auth/drive.readonly",
-            ]
-            creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
-            gc = gspread.authorize(creds)
             sh = gc.open_by_key(sheet_id)
 
             eng_raw = _read_gspread_tab_df(sh, eng_tab, allow_empty=False)
@@ -5030,6 +5418,12 @@ def main():
         ("undo_notice", None),
         ("_hydrated_from_disk", False),
         ("_browser_checked", False),
+        ("_cloud_checked", False),
+        ("_force_cloud_reload", False),
+        ("_cloud_sync_ok", False),
+        ("_cloud_sync_error", None),
+        ("_cloud_last_sync_at", None),
+        ("_remote_sync_toast", None),
         ("_load_req_id", f"init_{int(time.time() * 1000)}"),
         ("_pending_clear_id", None),
         ("_confirm_manual_clear", False),
@@ -5039,7 +5433,7 @@ def main():
         ("_browser_sync_payload", None),
         ("_browser_sync_seq", 0),
         ("_last_imported_backup_sig", ""),
-        ("_restored_from_browser_banner", False),
+        ("_restored_source_label", ""),
         ("saved_eng_upload_names", []),
         ("saved_ms_upload_names", []),
         ("saved_cs_upload_names", []),
@@ -5050,15 +5444,76 @@ def main():
         if key not in st.session_state:
             st.session_state[key] = default
 
-    # Step 0A: Load server disk cache once (if container is awake)
+    # Step 0A: Load Shared Cloud State (Google Sheet 'Portal State') + Server Disk BEFORE widgets!
+    # Works across ALL laptops with zero backup file needed, and NEVER clears overnight.
+    active_gs_url = st.session_state.get("gsheet_url_input", DEFAULT_GSHEET_URL)
+    active_state_tab = st.session_state.get("gsheet_state_tab_input", DEFAULT_GSHEET_STATE_TAB)
+    active_webhook_url = _get_sync_webhook_url()
+    cloud_transport_key, cloud_transport_label = get_cloud_sync_transport(active_gs_url)
+
+    if st.session_state._force_cloud_reload:
+        st.session_state._force_cloud_reload = False
+        fetch_cloud_state_meta.clear()
+        load_cloud_state_full.clear()
+        cloud_latest = load_cloud_state_full(active_gs_url, active_state_tab, webhook_url=active_webhook_url)
+        if isinstance(cloud_latest, dict):
+            if cloud_latest.get("cleared"):
+                # Teammate manually cleared on another laptop -> clear this laptop cleanly too!
+                clear_portal_state()
+                clear_req_id = f"clear_{int(time.time() * 1000)}"
+                saved_toast = "🗑️ တခြား Laptop မှ Manual Reset လုပ်လိုက်သောကြောင့် Sync ရှင်းလင်းပြီးပါပြီ။"
+                for k in list(st.session_state.keys()):
+                    del st.session_state[k]
+                st.session_state._hydrated_from_disk = True
+                st.session_state._cloud_checked = True
+                st.session_state._browser_checked = True
+                st.session_state._pending_clear_id = clear_req_id
+                st.session_state._remote_sync_toast = saved_toast
+                st.rerun()
+            elif _has_meaningful_state(cloud_latest):
+                _apply_saved_state_to_session(cloud_latest)
+                save_portal_state(cloud_latest)
+                st.session_state._cloud_sync_ok = True
+                st.session_state._cloud_last_sync_at = cloud_latest.get("saved_at")
+                st.session_state._restored_source_label = "☁️ Google Sheet (Shared Team Sync)"
+                st.session_state._browser_sync_seq = int(time.time() * 1000)
+
     if not st.session_state._hydrated_from_disk:
         disk_saved = load_portal_state()
         if _has_meaningful_state(disk_saved):
             _apply_saved_state_to_session(disk_saved)
+            st.session_state._restored_source_label = "💾 Server Cache"
         st.session_state._hydrated_from_disk = True
 
+    if not st.session_state._cloud_checked:
+        cloud_saved = load_cloud_state_full(active_gs_url, active_state_tab, webhook_url=active_webhook_url)
+        st.session_state._cloud_checked = True
+        if isinstance(cloud_saved, dict):
+            cl_ep = int(cloud_saved.get("saved_epoch") or 0)
+            cur_ep = int(st.session_state.get("_last_saved_epoch") or 0)
+            if cloud_saved.get("cleared"):
+                st.session_state._cloud_cleared_epoch = cl_ep
+                if cl_ep >= cur_ep:
+                    # Cloud was manually cleared more recently than server disk -> clear disk & skip resurrecting old localStorage
+                    clear_portal_state()
+                    st.session_state.assignments = None
+                    st.session_state.change_history = []
+                    st.session_state._last_saved_epoch = cl_ep
+                    st.session_state._last_saved_time = None
+                    st.session_state._last_saved_sig = ""
+                    st.session_state._browser_sync_payload = None
+            elif _has_meaningful_state(cloud_saved):
+                cur_has = _has_meaningful_state(_build_current_state_payload())
+                if (not cur_has) or (cl_ep >= cur_ep):
+                    _apply_saved_state_to_session(cloud_saved)
+                    save_portal_state(cloud_saved)
+                    st.session_state._cloud_sync_ok = True
+                    st.session_state._cloud_last_sync_at = cloud_saved.get("saved_at")
+                    st.session_state._restored_source_label = "☁️ Google Sheet (Shared Team Sync)"
+                    st.session_state._browser_checked = True  # Cloud already has the authoritative shared state!
+
     # Step 0B: Permanent Browser localStorage Sync Bridge (FIXED position BEFORE any widgets!)
-    # Survives overnight Streamlit Cloud sleep, container reboots, GitHub redeploys & browser restarts.
+    # Acts as instant local fallback when Cloud Sync isn't configured yet, and mirrors Cloud state locally.
     state_bridge = _get_state_bridge_component()
 
     if st.session_state._pending_clear_id:
@@ -5090,14 +5545,21 @@ def main():
         ):
             st.session_state._browser_checked = True
             browser_saved = bridge_resp.get("state") if bridge_resp.get("found") else None
+            cloud_cleared_ep = int(st.session_state.get("_cloud_cleared_epoch") or 0)
             if _has_meaningful_state(browser_saved):
                 cur_ep = int(st.session_state.get("_last_saved_epoch") or 0)
                 br_ep = int(browser_saved.get("saved_epoch") or 0)
                 cur_has = _has_meaningful_state(_build_current_state_payload())
-                if (not cur_has) or (br_ep > cur_ep):
+                if br_ep <= cloud_cleared_ep:
+                    # Cloud was manually cleared AFTER this browser copy -> do NOT resurrect old browser data!
+                    st.session_state._pending_clear_id = f"clear_stale_{int(time.time() * 1000)}"
+                elif (not cur_has) or (br_ep > cur_ep):
                     _apply_saved_state_to_session(browser_saved)
                     save_portal_state(browser_saved)
-                    st.session_state._restored_from_browser_banner = True
+                    st.session_state._restored_source_label = "🖥️ Browser Storage"
+                    # If Cloud Write is available, push restored browser state up to Cloud so teammates see it too!
+                    if cloud_transport_key in ("gspread", "webhook"):
+                        save_cloud_state(browser_saved, active_gs_url, active_state_tab, webhook_url=active_webhook_url)
                 elif cur_has and cur_ep > br_ep:
                     st.session_state._browser_sync_seq = int(time.time() * 1000)
                     st.rerun()
@@ -5105,15 +5567,15 @@ def main():
                 st.session_state._browser_sync_seq = int(time.time() * 1000)
                 st.rerun()
         else:
-            # Wait briefly (~100ms) for browser localStorage check ONLY if server disk had no data yet
+            # Wait briefly (~100ms) for browser localStorage check ONLY if Cloud & Disk had no data yet
             if not _has_meaningful_state(_build_current_state_payload()):
-                st.info("⏳ သိမ်းထားသော Plan Data (Browser Storage) ကို စစ်ဆေးပြန်ယူနေပါသည်...")
+                st.info("⏳ သိမ်းထားသော Plan Data ကို စစ်ဆေးပြန်ယူနေပါသည်...")
                 if st.button("⏭️ Skip / အသစ်စမည်", key="btn_skip_browser_restore"):
                     st.session_state._browser_checked = True
                     st.rerun()
                 st.stop()
     else:
-        # Already hydrated -> Check if widget inputs changed on this rerun, persist & push to browser localStorage!
+        # Already hydrated -> Check if widget inputs changed on this rerun, persist & push to Cloud + Browser!
         _persist_current_state()
         sync_payload = st.session_state.get("_browser_sync_payload")
         if _has_meaningful_state(sync_payload):
@@ -5134,6 +5596,10 @@ def main():
                 key="duty_state_bridge",
                 default=None,
             )
+
+    if st.session_state.get("_remote_sync_toast"):
+        st.toast(st.session_state._remote_sync_toast, icon="☁️")
+        st.session_state._remote_sync_toast = None
 
     # ------------------------------------------
     # SIDEBAR: MASTER DATA & SETTINGS
@@ -5192,8 +5658,19 @@ def main():
                     value=gsheet_bad_tab,
                     key="gsheet_bad_tab_input",
                 )
+                gsheet_state_tab = st.text_input(
+                    "Shared Plan State Tab Name",
+                    value=st.session_state.get("gsheet_state_tab_input", DEFAULT_GSHEET_STATE_TAB),
+                    key="gsheet_state_tab_input",
+                )
+                st.text_input(
+                    "Apps Script Sync URL (Optional — Service Account မသုံးလျှင်)",
+                    value=st.session_state.get("sync_webhook_url_input", DEFAULT_SYNC_WEBHOOK_URL),
+                    placeholder="https://script.google.com/macros/s/.../exec",
+                    key="sync_webhook_url_input",
+                )
                 st.caption(
-                    "Auto-Sync: 60 စက္ကန့်တစ်ခါ အလိုအလျောက် စစ်ပေးပြီး ချက်ချင်းဆွဲချင်ပါက **Sync Google Sheet Now** ကို နှိပ်နိုင်ပါသည်။"
+                    "Master Data Auto-Sync: 60 စက္ကန့်တစ်ခါ | Shared Team Plan Sync: 15 စက္ကန့်တစ်ခါ စစ်ပေးပါသည်။"
                 )
 
             try:
@@ -5304,32 +5781,58 @@ def main():
         )
 
         st.divider()
-        st.subheader("💾 Permanent Save (Auto-Clear ပိတ်ထားသည်)")
-        if st.session_state._last_saved_time:
-            restore_note = " (Browser မှ ပြန်ယူပြီး)" if st.session_state.get("_restored_from_browser_banner") else ""
-            st.caption(
-                f"✅ Saved at: **{st.session_state._last_saved_time}**{restore_note}\n\n"
-                "🔒 **Manual Reset မလုပ်မချင်း Auto မပျက်ပါ** — နောက်ရက်ရောက်လည်း (Cloud Sleep / Refresh / Browser ပိတ်ပြန်ဖွင့်) မနေ့က Plan အတိုင်း ဆက်ရှိနေပါမည်။"
+        st.subheader("☁️ Team Cloud Sync (Multi-Laptop)")
+
+        cur_t_key, cur_t_label = get_cloud_sync_transport(gsheet_url)
+        cur_state_tab = st.session_state.get("gsheet_state_tab_input", DEFAULT_GSHEET_STATE_TAB)
+        cur_wh_url = _get_sync_webhook_url()
+
+        if cur_t_key in ("gspread", "webhook"):
+            if st.session_state.get("_cloud_sync_error"):
+                st.warning(f"⚠️ Cloud Sync Warning: {st.session_state._cloud_sync_error}")
+            else:
+                st.success(
+                    f"☁️ **Multi-Laptop Sync Active!**\n\n"
+                    f"• Backend: **{cur_t_label}**\n"
+                    f"• Shared Tab: **`{cur_state_tab}`**\n"
+                    f"• Last Saved: **{st.session_state._last_saved_time or '-'}**\n\n"
+                    "🔒 Manual Clear မလုပ်မချင်း ညဘက် Auto မပျက်ဘဲ Laptop တိုင်းတွင် တူတူပေါ်ပါမည်။"
+                )
+            live_auto_sync = st.toggle(
+                "⚡ Live Team Auto-Sync (15s)",
+                value=True,
+                key="live_auto_sync_toggle",
+                help="On ထားပါက တခြား Laptop မှ Edit လုပ်လိုက်သည်နှင့် 15 စက္ကန့်အတွင်း ဤ Laptop တွင် Auto Update ပြပေးပါမည်။",
             )
+            if st.button("🔄 Pull Latest Team Plan Now", use_container_width=True, key="btn_sidebar_pull_cloud"):
+                st.session_state._force_cloud_reload = True
+                st.session_state._remote_sync_toast = "☁️ Google Sheet မှ နောက်ဆုံး Team Plan ကို ဆွဲယူပြီးပါပြီ!"
+                st.rerun()
         else:
-            st.caption(
-                "Data ထည့်လိုက်တာနဲ့ Browser + Server ၂ နေရာလုံးတွင် အမြဲတမ်း Auto-Save သိမ်းပေးထားပါမည် (Manual Clear မလုပ်မချင်း မပျက်ပါ)။"
+            live_auto_sync = False
+            st.warning(
+                "💻 **Local Save Mode (ဤ Laptop တစ်လုံးတည်းသာ)**\n\n"
+                "တခြား Laptop များနှင့်ပါ Real-Time Sync ဖြစ်ပြီး Backup မလိုဘဲ အမြဲပေါ်နေစေရန် Streamlit Cloud Secrets ထဲတွင် **`portal_sync_url`** (Apps Script) သို့မဟုတ် **`[gcp_service_account]`** ထည့်ပေးပါ။"
             )
+            if st.session_state._last_saved_time:
+                st.caption(f"✅ Local Saved at: **{st.session_state._last_saved_time}**")
 
         if not st.session_state.get("_confirm_manual_clear", False):
             if st.button("🗑️ Manual Reset / Clear All Data", use_container_width=True, key="btn_ask_manual_clear"):
                 st.session_state._confirm_manual_clear = True
                 st.rerun()
         else:
-            st.warning("⚠️ လက်ရှိ Plan နှင့် Assign အားလုံးကို အပြီးဖျက်မှာ သေချာပါသလား?")
+            st.warning("⚠️ လက်ရှိ Plan နှင့် Assign အားလုံးကို (Laptop အားလုံးမှပါ) အပြီးဖျက်မှာ သေချာပါသလား?")
             mc1, mc2 = st.columns(2)
             with mc1:
                 if st.button("✅ ဖျက်မည်", type="primary", use_container_width=True, key="btn_confirm_manual_clear"):
                     clear_portal_state()
+                    clear_cloud_state(gsheet_url, cur_state_tab, webhook_url=cur_wh_url)
                     clear_req_id = f"clear_{int(time.time() * 1000)}"
                     for k in list(st.session_state.keys()):
                         del st.session_state[k]
                     st.session_state._hydrated_from_disk = True
+                    st.session_state._cloud_checked = True
                     st.session_state._browser_checked = True
                     st.session_state._pending_clear_id = clear_req_id
                     st.rerun()
@@ -6037,10 +6540,17 @@ def main():
             else "Undo လုပ်စရာ ပြောင်းလဲမှု မရှိသေးပါ (Ctrl+Z)"
         )
 
-        if overloaded_dual_ms:
+        cloud_active_now = cloud_transport_key in ("gspread", "webhook")
+        if overloaded_dual_ms and cloud_active_now:
+            dl_col1, dl_col_undo, dl_col_sync, dl_col2 = st.columns([1.8, 1.15, 1.15, 1.5])
+        elif overloaded_dual_ms:
             dl_col1, dl_col_undo, dl_col2 = st.columns([2, 1.3, 1.7])
+            dl_col_sync = None
+        elif cloud_active_now:
+            dl_col1, dl_col_undo, dl_col_sync, dl_col2 = st.columns([2.1, 1.25, 1.25, 0.4])
         else:
             dl_col1, dl_col_undo, dl_col2 = st.columns([2.2, 1.3, 1.5])
+            dl_col_sync = None
 
         with dl_col1:
             st.download_button(
@@ -6060,6 +6570,18 @@ def main():
                 key="btn_global_undo_main",
             ):
                 if _perform_undo():
+                    st.rerun()
+
+        if dl_col_sync is not None:
+            with dl_col_sync:
+                if st.button(
+                    "☁️ Sync Team Edits",
+                    use_container_width=True,
+                    help="တခြား Laptop မှ Edit လုပ်ထားသော နောက်ဆုံး Assign များကို ချက်ချင်းဆွဲယူမည်",
+                    key="btn_main_sync_team",
+                ):
+                    st.session_state._force_cloud_reload = True
+                    st.session_state._remote_sync_toast = "☁️ နောက်ဆုံး Team Edit များကို Sync ဆွဲယူပြီးပါပြီ!"
                     st.rerun()
 
         _inject_global_ctrl_z_shortcut(can_undo_now)
@@ -6422,6 +6944,38 @@ def main():
 
     # Auto-save any input changes (even before clicking Auto Assign)
     _persist_current_state()
+
+    # Lightweight Background Team-Sync Poller (checks ONLY tiny meta cell every 15s!)
+    # Automatically refreshes screen ONLY when another laptop pushed a newer edit or manual clear.
+    if (
+        cloud_transport_key in ("gspread", "webhook")
+        and st.session_state.get("live_auto_sync_toggle", True)
+        and hasattr(st, "fragment")
+    ):
+        @st.fragment(run_every=15)
+        def _live_team_sync_watcher():
+            try:
+                cur_url = st.session_state.get("gsheet_url_input", DEFAULT_GSHEET_URL)
+                cur_tab = st.session_state.get("gsheet_state_tab_input", DEFAULT_GSHEET_STATE_TAB)
+                cur_wh = _get_sync_webhook_url()
+                remote_meta = fetch_cloud_state_meta(cur_url, cur_tab, webhook_url=cur_wh)
+                if not isinstance(remote_meta, dict):
+                    return
+                remote_ep = int(remote_meta.get("saved_epoch") or 0)
+                local_ep = int(st.session_state.get("_last_saved_epoch") or 0)
+                if remote_ep > local_ep:
+                    st.session_state._force_cloud_reload = True
+                    st.session_state._remote_sync_toast = (
+                        f"☁️ တခြား Laptop မှ Edit ({remote_meta.get('saved_at', '')}) ကို Auto-Sync လုပ်ပြီးပါပြီ!"
+                    )
+                    try:
+                        st.rerun(scope="app")
+                    except TypeError:
+                        st.rerun()
+            except Exception:
+                pass
+
+        _live_team_sync_watcher()
 
 
 if __name__ == "__main__":
